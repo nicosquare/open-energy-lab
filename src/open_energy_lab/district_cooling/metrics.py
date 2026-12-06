@@ -19,7 +19,7 @@ def summary(
     total_kwh = trace.total_kw.sum()
     peak_kw = trace.total_kw.max()
     cost = float(trace.total_kw @ price) + demand_charge_per_kw * peak_kw
-    discharged = -trace.tank_rt[trace.tank_rt < 0.0].sum()
+    discharged = np.clip(-trace.tank_rt, 0.0, None).sum()
     usable = tank.capacity_rth * (tank.soc_max - tank.soc_min)
     return {
         "chiller_kwh": float(chiller_kwh),
