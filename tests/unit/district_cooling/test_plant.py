@@ -11,6 +11,7 @@ from open_energy_lab.district_cooling import (
     eir_temperature_factor,
     replay,
     scale_to_peak,
+    wet_bulb_stull,
 )
 
 
@@ -85,3 +86,22 @@ def test_scale_to_peak() -> None:
 def test_rejects_non_convex_part_load_curve() -> None:
     with pytest.raises(ValueError, match="convex"):
         ChillerGroup(2, 100.0, 0.5, (0.3, 0.5, 1.0), (0.3, 0.7, 1.0), 0.3)
+
+
+def test_wet_bulb_stull_matches_the_paper_example() -> None:
+    # Stull (2011): T = 20 C, RH = 50 % gives Tw = 13.7 C.
+    assert wet_bulb_stull(20.0, 50.0) == pytest.approx(13.7, abs=0.05)
+
+
+def test_wet_bulb_stays_below_dry_bulb_and_meets_it_near_saturation() -> None:
+    t = np.array([15.0, 30.0, 45.0, 30.0])
+    tw = wet_bulb_stull(t, [10.0, 40.0, 10.0, 99.0])
+    assert (tw <= t).all()
+    assert tw[3] == pytest.approx(30.0, abs=0.7)  # within Stull's stated error
+
+
+def test_wet_bulb_rejects_impossible_humidity() -> None:
+    with pytest.raises(ValueError, match="0-100"):
+        wet_bulb_stull(30.0, 101.0)
+    with pytest.raises(ValueError, match="finite"):
+        wet_bulb_stull([30.0, np.nan], 50.0)

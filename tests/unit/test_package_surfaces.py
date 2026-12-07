@@ -114,6 +114,7 @@ EXPECTED_EXPORTS = {
         "replay",
         "scale_to_peak",
         "summary",
+        "wet_bulb_stull",
         "window_metrics",
     ],
     "control": [
