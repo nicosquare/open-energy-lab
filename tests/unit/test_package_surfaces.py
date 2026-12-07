@@ -104,6 +104,18 @@ EXPECTED_EXPORTS = {
         "settle_restoration_services",
         "settle_stacked_services",
     ],
+    "district_cooling": [
+        "Auxiliaries",
+        "ChillerGroup",
+        "Plant",
+        "Replay",
+        "Tank",
+        "eir_temperature_factor",
+        "replay",
+        "scale_to_peak",
+        "summary",
+        "window_metrics",
+    ],
     "control": [
         "AFRRBaselineMode",
         "MFRRBaselineMode",

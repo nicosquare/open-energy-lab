@@ -9,6 +9,7 @@ SCAFFOLD_MODULES = [
     "planning",
     "control",
     "visualization",
+    "district_cooling",
 ]
 
 
