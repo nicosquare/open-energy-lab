@@ -69,7 +69,8 @@ def test_unsaturated_replay_delivers_exactly_what_is_requested() -> None:
     metrics = delivery_metrics(replay, product_steps=1800)
     assert not metrics["non_delivery"].any()
     np.testing.assert_allclose(metrics["e_e"], 0.0)
-    np.testing.assert_allclose(metrics["recovery_s"], 0.0)
+    np.testing.assert_allclose(metrics["not_ready_s"], 0.0)
+    assert np.isnan(metrics["recovery_s"]).all() and not metrics["recovery_censored"].any()
 
 
 def test_empty_battery_fails_delivery_and_reports_recovery_and_availability() -> None:
@@ -88,10 +89,14 @@ def test_empty_battery_fails_delivery_and_reports_recovery_and_availability() ->
     assert m["undelivered_kwh"][0] == pytest.approx(undelivered_kwh)
     assert m["e_e"][0] == pytest.approx(undelivered_kwh / (4.0 * 0.25))
     assert m["e_p_max"][0] == pytest.approx(1.0)
-    # never ready in product 1 (1 kWh < 4 kW x 15 min); censored at its end
-    assert m["recovery_s"][0] == 1800
+    # never ready in product 1 (1 kWh < 4 kW x 15 min)
+    assert m["not_ready_s"][0] == 1800
     # product 2 charges at 4 kW x 0.95: ready again once 1/0.95 kWh is stored, after ~998 s
-    assert m["recovery_s"][1] == pytest.approx(1.0526316 / 3.8 * 3600, abs=1.0)
+    assert m["not_ready_s"][1] == pytest.approx(1.0526316 / 3.8 * 3600, abs=1.0)
+    # the shortfall lasts to the end of product 1, so recovery spans into product 2
+    assert m["recovery_s"][0] == m["not_ready_s"][1]
+    assert np.isnan(m["recovery_s"][1])
+    assert not m["recovery_censored"].any()
     assert replay.soc[-1] == pytest.approx(0.1 + 1.9 / 10.0)
     # 1.9 kWh x 0.95 / 0.25 h = 7.2 kW of energy, capped by the 5 kW power limit
     assert m["next_available_kw"].tolist() == pytest.approx([0.0, 5.0])
@@ -108,6 +113,13 @@ def test_short_shortfall_below_two_seconds_is_not_non_delivery() -> None:
     )
     # only step 2 falls short (step 1 is fully served), so the run is 1 s < 2 s
     assert not delivery_metrics(replay, product_steps=10)["non_delivery"][0]
+
+
+def test_recovery_is_censored_when_the_replay_ends_first() -> None:
+    battery = _battery(initial_soc=0.2)
+    replay = replay_fcr(np.ones(1800), dt_s=1.0, baseline_kw=0.0, capacity_kw=4.0, battery=battery)
+    m = delivery_metrics(replay, product_steps=1800)
+    assert m["recovery_censored"][0] and m["recovery_s"][0] == 0.0
 
 
 def test_zero_capacity_product_has_nan_normalised_metrics() -> None:

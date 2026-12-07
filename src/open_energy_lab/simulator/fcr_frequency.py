@@ -141,9 +141,12 @@ def delivery_metrics(
       in a row (study choice; RTE asks response to start within 2 s, art. 4.G.2).
     - ``e_p_max`` / ``e_p_rms``: power error divided by R.
     - ``e_e``: undelivered energy divided by ``R * minimum_activation_hours``.
-    - ``recovery_s``: longest stretch in the product when the stored energy could not
-      hold full activation for ``minimum_activation_hours`` in both directions
-      (censored at the product end).
+    - ``not_ready_s``: time in the product when the stored energy could not hold full
+      activation for ``minimum_activation_hours`` in both directions (outside the
+      ready band); a risk indicator, nonzero under ordinary SOC drift.
+    - ``recovery_s``: from the product's last shortfall step to the first step back in
+      the ready band, possibly in a later product; NaN without a shortfall. If the
+      replay ends first, it runs to the end and ``recovery_censored`` is True.
     - ``next_available_kw``: largest symmetric R the end-of-product energy and power
       limits support for ``minimum_activation_hours``, ignoring the baseline.
 
@@ -171,9 +174,16 @@ def delivery_metrics(
     ready = sustainable_kw[:-1].reshape(shape) >= capacity - 1e-9
     end = sustainable_kw[product_steps::product_steps]
 
+    bad = (error > tolerance * r[:, None]) & (r[:, None] > 0.0)
+    # index of the first ready step at or after each step (n if none)
+    candidates = np.where(ready.ravel(), np.arange(n), n)
+    next_ready = np.r_[np.minimum.accumulate(candidates[::-1])[::-1], n]
+    last_bad = np.arange(shape[0]) * product_steps + product_steps - 1 - bad[:, ::-1].argmax(axis=1)
+    back = next_ready[last_bad + 1]
+    has_shortfall = bad.any(axis=1)
+
     with np.errstate(invalid="ignore", divide="ignore"):
         denom = np.where(r > 0.0, r, np.nan)
-        bad = error > tolerance * r[:, None]
         return {
             "capacity_kw": r,
             "non_delivery": np.array(
@@ -183,7 +193,9 @@ def delivery_metrics(
             "e_p_max": error.max(axis=1) / denom,
             "e_p_rms": np.sqrt((error**2).mean(axis=1)) / denom,
             "e_e": error.sum(axis=1) * hours / (denom * minimum_activation_hours),
-            "recovery_s": np.array([_longest_run(~row) for row in ready]) * replay.dt_s,
+            "not_ready_s": (~ready).sum(axis=1) * replay.dt_s,
+            "recovery_s": np.where(has_shortfall, (back - last_bad - 1) * replay.dt_s, np.nan),
+            "recovery_censored": has_shortfall & (back == n),
             "next_available_kw": np.minimum(
                 np.maximum(end, 0.0), min(b.max_charge_kw, b.max_discharge_kw)
             ),
