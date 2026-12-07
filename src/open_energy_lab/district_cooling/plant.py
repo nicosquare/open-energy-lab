@@ -1,6 +1,7 @@
 """District-cooling plant: chiller group, chilled-water tank, auxiliaries, hourly replay.
 
 The step is fixed at one hour, so RT and RT-h per step are the same number.
+Equations and replay rules: examples/district_cooling/plant_walkthrough.ipynb (Model).
 """
 
 from __future__ import annotations
