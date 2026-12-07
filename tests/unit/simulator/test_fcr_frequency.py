@@ -87,7 +87,7 @@ def test_empty_battery_fails_delivery_and_reports_recovery_and_availability() ->
     assert m["non_delivery"].tolist() == [True, False]
     undelivered_kwh = 4.0 * 0.5 - 1.0 * 0.95
     assert m["undelivered_kwh"][0] == pytest.approx(undelivered_kwh)
-    assert m["e_e"][0] == pytest.approx(undelivered_kwh / (4.0 * 0.25))
+    assert m["e_e"][0] == pytest.approx(undelivered_kwh / (4.0 * 0.5))  # R x 30-min product
     assert m["e_p_max"][0] == pytest.approx(1.0)
     # never ready in product 1 (1 kWh < 4 kW x 15 min)
     assert m["not_ready_s"][0] == 1800

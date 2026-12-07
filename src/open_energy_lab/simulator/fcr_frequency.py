@@ -140,7 +140,8 @@ def delivery_metrics(
     - ``non_delivery``: shortfall above ``tolerance * R`` for at least ``min_duration_s``
       in a row (study choice; RTE asks response to start within 2 s, art. 4.G.2).
     - ``e_p_max`` / ``e_p_rms``: power error divided by R.
-    - ``e_e``: undelivered energy divided by ``R * minimum_activation_hours``.
+    - ``e_e``: undelivered energy divided by ``R * T_b``, T_b the product length
+      (papers/epita-refinement.md).
     - ``not_ready_s``: time in the product when the stored energy could not hold full
       activation for ``minimum_activation_hours`` in both directions (outside the
       ready band); a risk indicator, nonzero under ordinary SOC drift.
@@ -192,7 +193,7 @@ def delivery_metrics(
             "undelivered_kwh": error.sum(axis=1) * hours,
             "e_p_max": error.max(axis=1) / denom,
             "e_p_rms": np.sqrt((error**2).mean(axis=1)) / denom,
-            "e_e": error.sum(axis=1) * hours / (denom * minimum_activation_hours),
+            "e_e": error.sum(axis=1) / (denom * product_steps),
             "not_ready_s": (~ready).sum(axis=1) * replay.dt_s,
             "recovery_s": np.where(has_shortfall, (back - last_bad - 1) * replay.dt_s, np.nan),
             "recovery_censored": has_shortfall & (back == n),
