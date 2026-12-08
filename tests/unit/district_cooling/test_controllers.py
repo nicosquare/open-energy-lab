@@ -1,0 +1,89 @@
+from __future__ import annotations
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from open_energy_lab.district_cooling import (
+    Auxiliaries,
+    ChillerGroup,
+    Plant,
+    Tank,
+    load_limiting,
+    perfect_forecast,
+    price_threshold,
+    replay,
+    time_only,
+    time_soc,
+)
+
+HOURS = np.arange(48) % 24
+LOAD = 120.0 + 60.0 * np.sin(2 * np.pi * (HOURS - 9) / 24)
+TOU = np.where((HOURS >= 12) & (HOURS < 18), 0.3, 0.1)
+
+
+def make_plant(efficiency: float = 0.9, plr_points=(0.3, 0.5, 1.0), power_fraction=(0.45, 0.6, 1.0)) -> Plant:
+    return Plant(
+        chillers=ChillerGroup(
+            units=2, unit_capacity_rt=100.0, rated_kw_per_rt=0.5,
+            plr_points=plr_points, power_fraction=power_fraction, min_plr=0.3,
+        ),
+        tank=Tank(200.0, 100.0, 100.0, 0.0, round_trip_efficiency=efficiency),
+        auxiliaries=Auxiliaries(kw_per_rt=0.1, base_kw=5.0),
+    )
+
+
+def test_rule_requests() -> None:
+    np.testing.assert_allclose(time_only([1, 10, 14], range(0, 6), range(12, 18), 50.0), [50.0, 0.0, -50.0])
+    np.testing.assert_allclose(load_limiting([100.0, 150.0, 260.0], 150.0, 80.0), [50.0, 0.0, -80.0])
+    np.testing.assert_allclose(price_threshold([0.1, 0.2, 0.3], 0.1, 0.3, 40.0), [40.0, 0.0, -40.0])
+    with pytest.raises(ValueError):
+        price_threshold([0.1], 0.3, 0.3, 40.0)
+
+
+def test_time_soc_keeps_the_floor_and_the_charge_ceiling() -> None:
+    policy = time_soc(HOURS, LOAD, range(0, 6), range(12, 18), rate_rt=100.0, soc_floor_rth=50.0, production_ceiling_rt=150.0)
+    trace = replay(make_plant(), LOAD, 1.0, policy, initial_soc_rth=60.0)
+    assert trace.soc_rth.min() >= 50.0 - 1e-9
+    night = np.isin(HOURS, range(0, 6))
+    assert (trace.production_rt[night] <= 150.0 + 1e-9).all()
+    assert (trace.tank_rt[night] > 0.0).any() and (trace.tank_rt[HOURS >= 12] <= 0.0).all()
+
+
+def test_policy_and_array_requests_replay_the_same() -> None:
+    requests = time_only(HOURS, range(0, 6), range(12, 18), 80.0)
+    by_array = replay(make_plant(), LOAD, 1.0, requests, 100.0)
+    by_policy = replay(make_plant(), LOAD, 1.0, lambda t, soc: requests[t], 100.0)
+    np.testing.assert_allclose(by_policy.soc_rth, by_array.soc_rth)
+
+
+def test_perfect_forecast_schedule_replays_to_its_own_cost() -> None:
+    plant = make_plant()
+    schedule = perfect_forecast(plant, LOAD, 1.0, TOU, 100.0, mip_rel_gap=1e-2)
+    trace = replay(plant, LOAD, 1.0, schedule.tank_rt, 100.0, chillers_on=schedule.chillers_on)
+    assert schedule.status == "optimal"
+    assert float(trace.total_kw @ TOU) == pytest.approx(schedule.objective, rel=1e-6)
+    np.testing.assert_allclose(trace.soc_rth, schedule.soc_rth, atol=1e-6)
+    assert trace.unmet_rt.sum() == pytest.approx(0.0, abs=1e-6) and trace.soc_rth[-1] >= 100.0 - 1e-6
+
+
+def test_flat_price_with_lossy_tank_never_shifts() -> None:
+    # Constant kW/RT (linear part-load curve, fixed weather): any stored RT-h costs 1/eta - 1 more.
+    linear = make_plant(efficiency=0.9, plr_points=(0.3, 1.0), power_fraction=(0.3, 1.0))
+    schedule = perfect_forecast(linear, LOAD, 1.0, 0.2, 100.0, mip_rel_gap=1e-6)
+    assert np.clip(-schedule.tank_rt, 0.0, None).sum() == pytest.approx(0.0, abs=1e-6)
+    shifted = perfect_forecast(linear, LOAD, 1.0, TOU, 100.0, mip_rel_gap=1e-6)
+    assert np.clip(-shifted.tank_rt, 0.0, None).sum() > 50.0
+
+
+def test_demand_charge_and_power_cap() -> None:
+    plant, day, load = make_plant(), HOURS[:24], LOAD[:24]
+    energy_only = perfect_forecast(plant, load, 1.0, 0.1, 100.0, mip_rel_gap=1e-2)
+    with_charge = perfect_forecast(plant, load, 1.0, 0.1, 100.0, demand_charge_per_kw=50.0, mip_rel_gap=1e-2)
+    assert with_charge.total_kw.max() < energy_only.total_kw.max() - 1.0
+    cap = np.where((day >= 13) & (day < 16), 0.7 * energy_only.total_kw.max(), np.inf)
+    capped = perfect_forecast(plant, load, 1.0, 0.1, 100.0, power_cap_kw=cap, mip_rel_gap=1e-2)
+    assert (capped.total_kw <= cap + 1e-6).all() and capped.cap_excess_kw.sum() == pytest.approx(0.0, abs=1e-6)
+    with pytest.raises(ValueError):
+        perfect_forecast(plant, LOAD, 1.0, 0.1, 100.0, threads=11)

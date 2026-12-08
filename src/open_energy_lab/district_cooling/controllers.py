@@ -1,0 +1,217 @@
+"""Tank controllers for the district-cooling plant: rule-based family and perfect-forecast MILP.
+
+Every controller returns tank requests (an array, or a policy ``(t, soc_rth) -> RT``) and,
+for the MILP, chiller staging; ``replay`` applies them, so all controllers are scored by
+the same plant code.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+import time
+
+import numpy as np
+
+from .plant import Plant
+
+Policy = Callable[[int, float], float]
+
+
+def _in_hours(hour_of_day, hours: Iterable[int]) -> np.ndarray:
+    return np.isin(np.asarray(hour_of_day, dtype=int), list(hours))
+
+
+def time_only(hour_of_day, charge_hours: Iterable[int], discharge_hours: Iterable[int], rate_rt: float) -> np.ndarray:
+    """RB-T: charge at ``rate_rt`` in the charge hours, discharge at it in the discharge hours.
+
+    No SOC logic; the replay stops charging when full and discharging when empty.
+    """
+
+    charge, discharge = _in_hours(hour_of_day, charge_hours), _in_hours(hour_of_day, discharge_hours)
+    return np.where(charge, rate_rt, np.where(discharge, -rate_rt, 0.0))
+
+
+def time_soc(
+    hour_of_day,
+    load_rt,
+    charge_hours: Iterable[int],
+    discharge_hours: Iterable[int],
+    rate_rt: float,
+    soc_floor_rth: float = 0.0,
+    production_ceiling_rt: float = np.inf,
+) -> Policy:
+    """RB-TS (main industrial baseline): charge in the charge hours until full, discharge in
+    the discharge hours while stored cooling is above ``soc_floor_rth``.
+
+    ``production_ceiling_rt`` keeps load + charge below a ceiling, so night charging does
+    not set a new electric peak.
+    """
+
+    charge, discharge = _in_hours(hour_of_day, charge_hours), _in_hours(hour_of_day, discharge_hours)
+    load = np.asarray(load_rt, dtype=float)
+
+    def policy(t: int, soc_rth: float) -> float:
+        if charge[t]:
+            return max(0.0, min(rate_rt, production_ceiling_rt - load[t]))
+        if discharge[t]:
+            return -max(0.0, min(rate_rt, soc_rth - soc_floor_rth))
+        return 0.0
+
+    return policy
+
+
+def load_limiting(load_rt, setpoint_rt: float, rate_rt: float) -> np.ndarray:
+    """RB-L: chillers aim at ``setpoint_rt``; the tank discharges the load above it and
+    charges with the room below it."""
+
+    return np.clip(setpoint_rt - np.asarray(load_rt, dtype=float), -rate_rt, rate_rt)
+
+
+def price_threshold(price, charge_below: float, discharge_above: float, rate_rt: float) -> np.ndarray:
+    """RB-P: charge when the price is at or below one level, discharge at or above another."""
+
+    if charge_below >= discharge_above:
+        raise ValueError("charge_below must be lower than discharge_above")
+    p = np.asarray(price, dtype=float)
+    return np.where(p <= charge_below, rate_rt, np.where(p >= discharge_above, -rate_rt, 0.0))
+
+
+@dataclass(frozen=True, slots=True)
+class Schedule:
+    """MILP decisions to hand to ``replay`` (``tank_rt``, ``chillers_on``) and its own view."""
+
+    tank_rt: np.ndarray
+    chillers_on: np.ndarray
+    production_rt: np.ndarray
+    soc_rth: np.ndarray
+    total_kw: np.ndarray
+    unmet_rt: np.ndarray
+    cap_excess_kw: np.ndarray
+    objective: float
+    status: str
+    solve_seconds: float
+
+
+def perfect_forecast(
+    plant: Plant,
+    load_rt,
+    temperature_factor,
+    price_per_kwh,
+    initial_soc_rth: float,
+    *,
+    final_soc_rth: float | None = None,
+    demand_charge_per_kw: float = 0.0,
+    billing_period=None,
+    power_cap_kw=None,
+    penalty_per_rth: float = 1e3,
+    penalty_per_kw: float = 1e3,
+    threads: int = 1,
+    mip_rel_gap: float = 1e-3,
+    time_limit_s: float | None = None,
+) -> Schedule:
+    """Cost-optimal staging and tank flows with load, weather and prices known in advance.
+
+    Minimises energy cost + ``demand_charge_per_kw`` x the peak kW of each billing period
+    + penalties on unmet cooling and on kW above ``power_cap_kw`` (DR caps; ``inf`` or
+    ``nan`` where there is no cap). Chiller power is exact for the replay's model: with
+    ``n`` equally loaded units, ``n C k f g(P / nC)`` is the perspective of the convex
+    part-load curve ``g``, i.e. linear cuts ``k f (a_j C n + b_j P)`` per segment ``j``.
+    Charge and discharge are separate so the round-trip efficiency applies on charge.
+    The stored cooling at the end is at least ``final_soc_rth`` (default: the initial).
+    """
+
+    import pyomo.environ as pyo
+    from pyomo.contrib.appsi.solvers import Highs
+
+    if not 1 <= threads <= 10:
+        raise ValueError("threads must be in [1, 10] (shared-server limit)")
+    load = np.asarray(load_rt, dtype=float)
+    n_t = load.size
+    factor = np.broadcast_to(np.asarray(temperature_factor, dtype=float), load.shape)
+    price = np.broadcast_to(np.asarray(price_per_kwh, dtype=float), load.shape)
+    period = np.zeros(n_t, dtype=int) if billing_period is None else np.asarray(billing_period, dtype=int)
+    cap = np.full(n_t, np.inf) if power_cap_kw is None else np.broadcast_to(np.asarray(power_cap_kw, dtype=float), load.shape)
+    if load.ndim != 1 or period.shape != load.shape:
+        raise ValueError("load_rt and billing_period must be 1-D arrays of the same length")
+
+    c, k, a = plant.chillers, plant.tank, plant.auxiliaries
+    x, g = np.asarray(c.plr_points, dtype=float), np.asarray(c.power_fraction, dtype=float)
+    slopes = np.diff(g) / np.diff(x)
+    cuts = list(zip(g[:-1] - slopes * x[:-1], slopes))
+    s_min, s_max = k.soc_min * k.capacity_rth, k.soc_max * k.capacity_rth
+    final = initial_soc_rth if final_soc_rth is None else final_soc_rth
+    capped = [t for t in range(n_t) if np.isfinite(cap[t])]
+    periods = sorted(set(period.tolist()))
+
+    m = pyo.ConcreteModel()
+    T = range(n_t)
+    m.n = pyo.Var(T, domain=pyo.NonNegativeIntegers, bounds=(0, c.units))
+    m.p = pyo.Var(T, domain=pyo.NonNegativeReals)
+    m.ch = pyo.Var(T, domain=pyo.NonNegativeReals, bounds=(0, k.max_charge_rt))
+    m.dis = pyo.Var(T, domain=pyo.NonNegativeReals, bounds=lambda _, t: (0, min(k.max_discharge_rt, load[t])))
+    m.byp = pyo.Var(T, domain=pyo.NonNegativeReals)
+    m.unmet = pyo.Var(T, domain=pyo.NonNegativeReals)
+    m.soc = pyo.Var(T, bounds=(s_min, s_max))
+    m.ckw = pyo.Var(T, domain=pyo.NonNegativeReals)
+    m.excess = pyo.Var(capped, domain=pyo.NonNegativeReals)
+    m.peak = pyo.Var(periods, domain=pyo.NonNegativeReals)
+
+    def kw(t):
+        return m.ckw[t] + a.kw_per_rt * m.p[t] + a.base_kw
+
+    m.balance = pyo.Constraint(T, rule=lambda m, t: m.p[t] + m.unmet[t] == load[t] + m.ch[t] - m.dis[t] + m.byp[t])
+    m.p_max = pyo.Constraint(T, rule=lambda m, t: m.p[t] <= c.unit_capacity_rt * m.n[t])
+    m.p_min = pyo.Constraint(T, rule=lambda m, t: m.p[t] >= c.min_plr * c.unit_capacity_rt * m.n[t])
+    m.curve = pyo.Constraint(
+        T, range(len(cuts)),
+        rule=lambda m, t, j: m.ckw[t] >= c.rated_kw_per_rt * factor[t]
+        * (cuts[j][0] * c.unit_capacity_rt * m.n[t] + cuts[j][1] * m.p[t]),
+    )
+    m.store = pyo.Constraint(
+        T,
+        rule=lambda m, t: m.soc[t] == (1.0 - k.loss_per_hour) * (initial_soc_rth if t == 0 else m.soc[t - 1])
+        + k.round_trip_efficiency * m.ch[t] - m.dis[t],
+    )
+    m.final = pyo.Constraint(expr=m.soc[n_t - 1] >= final)
+    m.peak_def = pyo.Constraint(T, rule=lambda m, t: m.peak[period[t]] >= kw(t))
+    m.cap = pyo.Constraint(capped, rule=lambda m, t: kw(t) <= cap[t] + m.excess[t])
+    m.cost = pyo.Objective(
+        expr=sum(price[t] * kw(t) + penalty_per_rth * m.unmet[t] for t in T)
+        + demand_charge_per_kw * sum(m.peak[p] for p in periods)
+        + penalty_per_kw * sum(m.excess[t] for t in capped),
+        sense=pyo.minimize,
+    )
+
+    solver = Highs()
+    solver.config.load_solution = False
+    options = {"threads": threads, "mip_rel_gap": mip_rel_gap}
+    if time_limit_s is not None:
+        solver.config.time_limit = time_limit_s
+    solver.highs_options.update(options)
+    start = time.perf_counter()
+    result = solver.solve(m)
+    seconds = time.perf_counter() - start
+    status = str(result.termination_condition).split(".")[-1]
+    if result.best_feasible_objective is None:
+        raise RuntimeError(f"no feasible schedule found (termination: {status})")
+    result.solution_loader.load_vars()
+
+    def values(var, index=T):
+        return np.array([pyo.value(var[t]) for t in index], dtype=float)
+
+    ckw = values(m.ckw)
+    excess = np.zeros(n_t)
+    excess[capped] = values(m.excess, capped)
+    return Schedule(
+        tank_rt=values(m.ch) - values(m.dis),
+        chillers_on=np.rint(values(m.n)).astype(int),
+        production_rt=values(m.p),
+        soc_rth=values(m.soc),
+        total_kw=ckw + a.kw_per_rt * values(m.p) + a.base_kw,
+        unmet_rt=values(m.unmet),
+        cap_excess_kw=excess,
+        objective=float(pyo.value(m.cost)),
+        status=status,
+        solve_seconds=seconds,
+    )

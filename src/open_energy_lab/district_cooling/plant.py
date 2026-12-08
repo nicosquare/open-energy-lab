@@ -173,6 +173,9 @@ def replay(
 ) -> Replay:
     """Apply requested tank flows (and optional staging) hour by hour.
 
+    ``tank_rt`` is an array of requests or a policy ``tank_rt(t, soc_rth) -> float``
+    called each hour with the stored cooling at the start of the hour (closed loop).
+
     Requests are clipped to tank limits and to the load (no discharge beyond load).
     Without ``chillers_on`` the fewest units that cover load + charge run. When the
     chillers are short, charge is cut first and the rest is unmet. When production
@@ -182,9 +185,10 @@ def replay(
 
     load = np.asarray(load_rt, dtype=float)
     factor = np.broadcast_to(np.asarray(temperature_factor, dtype=float), load.shape)
-    request = np.asarray(tank_rt, dtype=float)
+    policy = tank_rt if callable(tank_rt) else None
+    request = None if policy else np.asarray(tank_rt, dtype=float)
     n_t = load.size
-    if load.ndim != 1 or request.shape != load.shape:
+    if load.ndim != 1 or (request is not None and request.shape != load.shape):
         raise ValueError("load_rt and tank_rt must be 1-D arrays of the same length")
     if np.any(load < 0.0) or np.any(factor <= 0.0):
         raise ValueError("load must be non-negative and temperature_factor positive")
@@ -203,9 +207,10 @@ def replay(
     running = np.zeros(n_t, dtype=int)
     soc = initial_soc_rth
     for t in range(n_t):
+        requested = float(policy(t, soc)) if policy else request[t]
         kept = soc * (1.0 - k.loss_per_hour)
         charge_room = max(0.0, min(k.max_charge_rt, (s_max - kept) / k.round_trip_efficiency))
-        q = min(max(request[t], -min(k.max_discharge_rt, kept - s_min, load[t])), charge_room)
+        q = min(max(requested, -min(k.max_discharge_rt, kept - s_min, load[t])), charge_room)
         need = load[t] + q
         n = int(staging[t]) if staging is not None else min(c.units, math.ceil(need / c.unit_capacity_rt - 1e-9))
         prod = min(need, n * c.unit_capacity_rt)

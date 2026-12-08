@@ -1,4 +1,4 @@
-"""Headless execution of the district-cooling plant walkthrough."""
+"""Headless execution of the district-cooling walkthroughs."""
 
 from __future__ import annotations
 
@@ -11,25 +11,44 @@ import pytest
 pytestmark = pytest.mark.notebook
 
 NOTEBOOK_PATH = Path("examples/district_cooling/plant_walkthrough.ipynb")
+CONTROLLERS_PATH = Path("examples/district_cooling/controllers_walkthrough.ipynb")
 
 
 def test_plant_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, monkeypatch) -> None:
+    _execute_with_checks(
+        NOTEBOOK_PATH,
+        "assert storage.unmet_rt.sum() < baseline.unmet_rt.sum()\n"
+        "assert dr['shifted_kwh'] > 0 and dr['sustained_hours'] >= 1\n"
+        "assert len(replay_figure.axes) == 4\n"
+        "assert (wet_bulb_by_day['humid'] > wet_bulb_by_day['dry']).all()",
+        tmp_path,
+        monkeypatch,
+    )
+
+
+def test_controllers_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, monkeypatch) -> None:
+    _execute_with_checks(
+        CONTROLLERS_PATH,
+        "assert sweep.loc[1.0, 'tank value %'] < 0.05 < sweep.loc[1.6, 'tank value %']\n"
+        "assert traces['MILP'].soc_rth[-1] >= S0 - 1e-6 and dr.cap_excess_kw.sum() < 1e-6\n"
+        "assert kpis.loc['MILP', 'cost'] <= kpis.loc['MILP, no tank', 'cost']",
+        tmp_path,
+        monkeypatch,
+    )
+
+
+def _execute_with_checks(path: Path, checks: str, tmp_path: Path, monkeypatch) -> None:
     import nbclient
     import nbformat
 
-    source_bytes = NOTEBOOK_PATH.read_bytes()
+    source_bytes = path.read_bytes()
     notebook = nbformat.reads(source_bytes.decode("utf-8"), as_version=4)
     assert all(
         cell.get("execution_count") is None and cell.get("outputs", []) == []
         for cell in notebook.cells
         if cell.cell_type == "code"
     )
-    check = nbformat.v4.new_code_cell(
-        "assert storage.unmet_rt.sum() < baseline.unmet_rt.sum()\n"
-        "assert dr['shifted_kwh'] > 0 and dr['sustained_hours'] >= 1\n"
-        "assert len(replay_figure.axes) == 4\n"
-        "assert (wet_bulb_by_day['humid'] > wet_bulb_by_day['dry']).all()"
-    )
+    check = nbformat.v4.new_code_cell(checks)
     check["id"] = "test-result-markers"
     notebook.cells.append(check)
 
@@ -47,4 +66,4 @@ def test_plant_notebook_executes_and_is_committed_without_outputs(tmp_path: Path
     nbclient.NotebookClient(notebook, timeout=180, kernel_name="oel-district-cooling").execute(
         cwd=str(Path.cwd())
     )
-    assert NOTEBOOK_PATH.read_bytes() == source_bytes
+    assert path.read_bytes() == source_bytes
