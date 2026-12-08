@@ -28,6 +28,29 @@ def eir_temperature_factor(
     return a + b * tchw + c * tchw**2 + d * tcond + e * tcond**2 + f * tchw * tcond
 
 
+def wet_bulb_stull(dry_bulb_c, relative_humidity_pct) -> np.ndarray:
+    """Wet-bulb temperature (deg C) from dry-bulb (deg C) and relative humidity (%) at sea level.
+
+    Stull (2011), J. Appl. Meteor. Climatol. 50, 2267-2269, doi:10.1175/JAMC-D-11-0143.1.
+    Fitted for -20 to 50 deg C and 5 to 99 % RH (error about -1 to +0.65 K); inputs outside
+    that fit range are still computed, so very dry hours carry a larger error.
+    """
+
+    t = np.asarray(dry_bulb_c, dtype=float)
+    rh = np.asarray(relative_humidity_pct, dtype=float)
+    if not (np.isfinite(t).all() and np.isfinite(rh).all()):
+        raise ValueError("dry-bulb and relative humidity must be finite")
+    if ((rh < 0.0) | (rh > 100.0)).any():
+        raise ValueError("relative humidity must be within 0-100 %")
+    return (
+        t * np.arctan(0.151977 * np.sqrt(rh + 8.313659))
+        + np.arctan(t + rh)
+        - np.arctan(rh - 1.676331)
+        + 0.00391838 * rh**1.5 * np.arctan(0.023101 * rh)
+        - 4.686035
+    )
+
+
 def scale_to_peak(profile_rt, peak_rt: float) -> np.ndarray:
     """Rescale a cooling-load profile so its maximum equals ``peak_rt``."""
 

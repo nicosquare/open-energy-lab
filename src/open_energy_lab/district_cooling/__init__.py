@@ -12,6 +12,7 @@ from .plant import (
     eir_temperature_factor,
     replay,
     scale_to_peak,
+    wet_bulb_stull,
 )
 
 __all__ = [
@@ -24,5 +25,6 @@ __all__ = [
     "replay",
     "scale_to_peak",
     "summary",
+    "wet_bulb_stull",
     "window_metrics",
 ]
