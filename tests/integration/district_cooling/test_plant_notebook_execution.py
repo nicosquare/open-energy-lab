@@ -27,7 +27,8 @@ def test_plant_notebook_executes_and_is_committed_without_outputs(tmp_path: Path
     check = nbformat.v4.new_code_cell(
         "assert storage.unmet_rt.sum() < baseline.unmet_rt.sum()\n"
         "assert dr['shifted_kwh'] > 0 and dr['sustained_hours'] >= 1\n"
-        "assert len(replay_figure.axes) == 4"
+        "assert len(replay_figure.axes) == 4\n"
+        "assert (wet_bulb_by_day['humid'] > wet_bulb_by_day['dry']).all()"
     )
     check["id"] = "test-result-markers"
     notebook.cells.append(check)
