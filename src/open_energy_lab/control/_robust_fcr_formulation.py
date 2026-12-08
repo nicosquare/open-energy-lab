@@ -1243,6 +1243,13 @@ def assemble_rolling_0800_model(
     ):
         model.xr[index].fix(value)
     constraints: dict[str, Any] = {}
+    step = problem.profile.fcr_offer_step_kw
+    if step is not None:
+        current_blocks = tuple(indices["current_fcr_indices"])
+        model.n_offer = pyo.Var(current_blocks, domain=pyo.NonNegativeIntegers)
+        constraints["fcr_offer_step"] = _add_constraint_family(model, pyo, "c_fcr_offer_step")
+        for b in current_blocks:
+            constraints["fcr_offer_step"].add(model.xr[b] == step * model.n_offer[b])
     for name in (
         "pointwise_charge_headroom",
         "pointwise_discharge_headroom",

@@ -24,6 +24,17 @@ from .scenario import BatteryComponent
 MIN_OFFER_KW = 1000.0  # RTE Regles SSY 4.H.3.2: 1 MW minimum FCR offer
 
 
+def offer_kw(capacity_kw: float | np.ndarray, step_kw: float = MIN_OFFER_KW) -> np.ndarray:
+    """Largest offer in whole ``step_kw`` steps not above ``capacity_kw``; 0 below one step.
+
+    RTE Regles SSY 4.H.3.2: offers of at least 1 MW in 1 MW steps.
+    """
+    if step_kw <= 0.0:
+        raise ValueError("step_kw must be positive")
+    # The small margin keeps sums like 999.9999999 kW from losing a whole step.
+    return np.floor(np.maximum(np.asarray(capacity_kw, dtype=float), 0.0) / step_kw + 1e-9) * step_kw
+
+
 def _params(batteries: Sequence[BatteryComponent]) -> dict[str, np.ndarray]:
     if not batteries:
         raise ValueError("at least one participant battery is required")
@@ -232,6 +243,7 @@ __all__ = [
     "MIN_OFFER_KW",
     "aggregate",
     "capability_summary",
+    "offer_kw",
     "replay_community",
     "shares_from_capability",
 ]
