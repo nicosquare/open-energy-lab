@@ -47,6 +47,17 @@ def test_tank_loses_the_hourly_fraction() -> None:
     assert trace.soc_rth[0] == pytest.approx(99.0)
 
 
+def test_round_trip_efficiency_applies_on_charge_and_caps_charge_at_room() -> None:
+    plant = make_plant()
+    lossy = Plant(plant.chillers, Tank(200.0, 100.0, 100.0, 0.0, round_trip_efficiency=0.8), plant.auxiliaries)
+    trace = replay(lossy, [0.0, 0.0, 100.0], 1.0, [100.0, 100.0, -100.0], initial_soc_rth=100.0)
+    # 100 RT charged stores 80; the next hour only 20 RT-h of room is left, i.e. 25 RT charged.
+    np.testing.assert_allclose(trace.tank_rt, [100.0, 25.0, -100.0])
+    np.testing.assert_allclose(trace.soc_rth, [180.0, 200.0, 100.0])
+    with pytest.raises(ValueError):
+        Tank(200.0, 100.0, 100.0, 0.0, round_trip_efficiency=0.0)
+
+
 def test_capacity_shortfall_cuts_charge_then_reports_unmet() -> None:
     trace = replay(make_plant(), [250.0, 180.0], 1.0, [0.0, 50.0], initial_soc_rth=0.0)
     assert trace.unmet_rt[0] == pytest.approx(50.0)
