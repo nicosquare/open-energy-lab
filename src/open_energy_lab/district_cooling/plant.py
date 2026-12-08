@@ -99,7 +99,12 @@ class ChillerGroup:
 
 @dataclass(frozen=True, slots=True)
 class Tank:
-    """Chilled-water storage as an energy state in RT-h with an hourly loss fraction."""
+    """Chilled-water storage as an energy state in RT-h with an hourly loss fraction.
+
+    ``round_trip_efficiency`` is the share of charged cooling that can later be
+    discharged (mixing across the thermocline); it is applied on charge. Charge
+    limits refer to the chiller side.
+    """
 
     capacity_rth: float
     max_charge_rt: float
@@ -107,6 +112,7 @@ class Tank:
     loss_per_hour: float
     soc_min: float = 0.0
     soc_max: float = 1.0
+    round_trip_efficiency: float = 1.0
 
     def __post_init__(self) -> None:
         if self.capacity_rth <= 0.0 or self.max_charge_rt < 0.0 or self.max_discharge_rt < 0.0:
@@ -115,6 +121,8 @@ class Tank:
             raise ValueError("loss_per_hour must be in [0, 1)")
         if not 0.0 <= self.soc_min <= self.soc_max <= 1.0:
             raise ValueError("need 0 <= soc_min <= soc_max <= 1")
+        if not 0.0 < self.round_trip_efficiency <= 1.0:
+            raise ValueError("round_trip_efficiency must be in (0, 1]")
 
 
 @dataclass(frozen=True, slots=True)
@@ -196,7 +204,7 @@ def replay(
     soc = initial_soc_rth
     for t in range(n_t):
         kept = soc * (1.0 - k.loss_per_hour)
-        charge_room = max(0.0, min(k.max_charge_rt, s_max - kept))
+        charge_room = max(0.0, min(k.max_charge_rt, (s_max - kept) / k.round_trip_efficiency))
         q = min(max(request[t], -min(k.max_discharge_rt, kept - s_min, load[t])), charge_room)
         need = load[t] + q
         n = int(staging[t]) if staging is not None else min(c.units, math.ceil(need / c.unit_capacity_rt - 1e-9))
@@ -211,7 +219,7 @@ def replay(
             q += add
             bypass = floor - prod - add
             prod = floor
-        soc = kept + q
+        soc = kept + (k.round_trip_efficiency * q if q > 0.0 else q)
         plr = prod / (n * c.unit_capacity_rt) if n else 0.0
         out["production"][t], out["tank"][t], out["soc"][t] = prod, q, soc
         out["unmet"][t], out["bypass"][t], out["plr"][t] = unmet, bypass, plr
