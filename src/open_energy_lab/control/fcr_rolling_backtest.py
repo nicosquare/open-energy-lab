@@ -823,8 +823,16 @@ class RollingFCRExperimentProfile:
     table_a1_parity_claim: bool
     source_refs: tuple[str, ...]
     semantics_version: str = ROLLING_FCR_PROFILE_VERSION
+    # Offers in whole steps (RTE Regles SSY 4.H.3.2: 1 MW minimum in 1 MW steps -> 1000.0);
+    # None keeps the continuous source formulation.
+    fcr_offer_step_kw: float | None = None
 
     def __post_init__(self) -> None:
+        if self.fcr_offer_step_kw is not None:
+            if not (math.isfinite(self.fcr_offer_step_kw) and self.fcr_offer_step_kw > 0.0):
+                raise RollingFCRValidationError("fcr_offer_step_kw must be positive and finite")
+            if self.state_mode != "rolling_0800":
+                raise RollingFCRValidationError("fcr_offer_step_kw is supported only by the 08:00 rolling profile")
         if self.profile_id not in _PROFILE_IDS:
             raise RollingFCRValidationError("unsupported rolling experiment profile")
         if self.formulation_kind not in {"restriction", "relaxation", "arbitrage_only"}:
@@ -879,6 +887,8 @@ class RollingFCRExperimentProfile:
             },
             "reference_revision": SOURCE_REFERENCE_REVISION,
             "source_refs": list(self.source_refs),
+            # Only when set, so fingerprints of existing continuous profiles do not change.
+            **({} if self.fcr_offer_step_kw is None else {"fcr_offer_step_kw": self.fcr_offer_step_kw}),
         }
 
 
