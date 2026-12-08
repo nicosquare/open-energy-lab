@@ -91,8 +91,9 @@ def test_empty_battery_fails_delivery_and_reports_recovery_and_availability() ->
     assert m["e_p_max"][0] == pytest.approx(1.0)
     # never ready in product 1 (1 kWh < 4 kW x 15 min)
     assert m["not_ready_s"][0] == 1800
-    # product 2 charges at 4 kW x 0.95: ready again once 1/0.95 kWh is stored, after ~998 s
-    assert m["not_ready_s"][1] == pytest.approx(1.0526316 / 3.8 * 3600, abs=1.0)
+    # product 2 charges at 4 kW x 0.95: ready again once a 15 min full activation would
+    # fall short by at most 1 % of R, i.e. 0.99/0.95 kWh is stored, after ~987 s
+    assert m["not_ready_s"][1] == pytest.approx(0.99 / 0.95 / 3.8 * 3600, abs=1.0)
     # the shortfall lasts to the end of product 1, so recovery spans into product 2
     assert m["recovery_s"][0] == m["not_ready_s"][1]
     assert np.isnan(m["recovery_s"][1])

@@ -60,6 +60,35 @@ class FCRReplay:
     def soc(self) -> np.ndarray:
         return self.stored_energy_kwh / self.battery.capacity_kwh
 
+    @property
+    def sustainable_kw(self) -> np.ndarray:
+        """Symmetric power the stored energy holds for MINIMUM_ACTIVATION_HOURS (n + 1)."""
+        return sustainable_kw(self.battery, self.stored_energy_kwh)
+
+    @property
+    def ready_kw(self) -> np.ndarray:
+        """Largest R the battery can hold during each step (energy before the step)."""
+        return self.sustainable_kw[:-1]
+
+    def readiness_shortfall_kw(self, capacity_kw: np.ndarray) -> np.ndarray:
+        """Shortfall a full activation of ``capacity_kw`` held for MINIMUM_ACTIVATION_HOURS
+        would cause, from the energy before each step."""
+        return np.maximum(capacity_kw - self.ready_kw, 0.0)
+
+    @property
+    def available_kw(self) -> np.ndarray:
+        """Largest R offerable from each state: energy and power limits (n + 1)."""
+        b = self.battery
+        return np.minimum(np.maximum(self.sustainable_kw, 0.0), min(b.max_charge_kw, b.max_discharge_kw))
+
+
+def sustainable_kw(battery: BatteryComponent, stored_kwh: np.ndarray) -> np.ndarray:
+    """Symmetric power ``stored_kwh`` can hold for MINIMUM_ACTIVATION_HOURS both ways."""
+    b = battery
+    down = (stored_kwh - b.min_soc * b.capacity_kwh) * b.discharge_efficiency
+    up = (b.max_soc * b.capacity_kwh - stored_kwh) / b.charge_efficiency
+    return np.minimum(down, up) / MINIMUM_ACTIVATION_HOURS
+
 
 def _per_step(value: float | np.ndarray, n: int, name: str) -> np.ndarray:
     array = np.broadcast_to(np.asarray(value, dtype=float), (n,)).copy()
@@ -133,23 +162,26 @@ def delivery_metrics(
     product_steps: int,
     tolerance: float = 0.01,
     min_duration_s: float = 2.0,
-    minimum_activation_hours: float = MINIMUM_ACTIVATION_HOURS,
 ) -> dict[str, np.ndarray]:
     """Per-product delivery metrics as columns (pass to ``pandas.DataFrame``).
+
+    ``replay`` is an ``FCRReplay`` or any replay with the same arrays,
+    ``readiness_shortfall_kw`` and ``available_kw`` (e.g. ``community.CommunityReplay``).
 
     - ``non_delivery``: shortfall above ``tolerance * R`` for at least ``min_duration_s``
       in a row (study choice; RTE asks response to start within 2 s, art. 4.G.2).
     - ``e_p_max`` / ``e_p_rms``: power error divided by R.
     - ``e_e``: undelivered energy divided by ``R * T_b``, T_b the product length
       (papers/epita-refinement.md).
-    - ``not_ready_s``: time in the product when the stored energy could not hold full
-      activation for ``minimum_activation_hours`` in both directions (outside the
-      ready band); a risk indicator, nonzero under ordinary SOC drift.
+    - ``not_ready_s``: time in the product when a full activation held for
+      MINIMUM_ACTIVATION_HOURS in either direction would be a non-delivery: its
+      shortfall would exceed ``tolerance * R`` (outside the ready band); a risk
+      indicator, nonzero under ordinary SOC drift.
     - ``recovery_s``: from the product's last shortfall step to the first step back in
       the ready band, possibly in a later product; NaN without a shortfall. If the
       replay ends first, it runs to the end and ``recovery_censored`` is True.
     - ``next_available_kw``: largest symmetric R the end-of-product energy and power
-      limits support for ``minimum_activation_hours``, ignoring the baseline.
+      limits support for MINIMUM_ACTIVATION_HOURS, ignoring the baseline.
 
     Normalised metrics are NaN for products with R = 0.
     """
@@ -166,14 +198,8 @@ def delivery_metrics(
     hours = replay.dt_s / 3600.0
     min_steps = max(1, math.ceil(min_duration_s / replay.dt_s - 1e-9))
 
-    b = replay.battery
-    stored = replay.stored_energy_kwh
-    headroom_down = (stored - b.min_soc * b.capacity_kwh) * b.discharge_efficiency
-    headroom_up = (b.max_soc * b.capacity_kwh - stored) / b.charge_efficiency
-    sustainable_kw = np.minimum(headroom_down, headroom_up) / minimum_activation_hours
-    # stored energy before each step decides readiness during that step
-    ready = sustainable_kw[:-1].reshape(shape) >= capacity - 1e-9
-    end = sustainable_kw[product_steps::product_steps]
+    shortfall = replay.readiness_shortfall_kw(replay.capacity_kw).reshape(shape)
+    ready = shortfall <= tolerance * capacity + 1e-9
 
     bad = (error > tolerance * r[:, None]) & (r[:, None] > 0.0)
     # index of the first ready step at or after each step (n if none)
@@ -197,9 +223,7 @@ def delivery_metrics(
             "not_ready_s": (~ready).sum(axis=1) * replay.dt_s,
             "recovery_s": np.where(has_shortfall, (back - last_bad - 1) * replay.dt_s, np.nan),
             "recovery_censored": has_shortfall & (back == n),
-            "next_available_kw": np.minimum(
-                np.maximum(end, 0.0), min(b.max_charge_kw, b.max_discharge_kw)
-            ),
+            "next_available_kw": replay.available_kw[product_steps::product_steps],
         }
 
 
@@ -211,4 +235,5 @@ __all__ = [
     "delivery_metrics",
     "fcr_activation",
     "replay_fcr",
+    "sustainable_kw",
 ]
