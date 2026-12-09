@@ -125,17 +125,24 @@ def parse_fcr_cooperation_day(
     if price_column is None or "PRODUCTNAME" not in header:
         raise ValueError(f"FCR results for {day} have no {area} settlement price")
     price_index, product_index = header.index(price_column), header.index("PRODUCTNAME")
-    blocks = []
+    prices: dict[str, set[float]] = {}
     for row in body:
         row = row + [None] * (len(header) - len(row))
         product, price = row[product_index], row[price_index]
-        if product is None:
-            continue
-        if not isinstance(price, float):
-            raise ValueError(f"FCR results for {day}: no {area} price for {product}")
-        start_hour, end_hour = (int(part) for part in str(product).split("_")[-2:])
+        if product is not None:
+            # a tender without results (e.g. a second tender of 2023-12-04) shows "-"
+            prices.setdefault(str(product), set()).update(
+                [price] if isinstance(price, float) else []
+            )
+    blocks = []
+    for product, values in prices.items():
+        if len(values) != 1:
+            raise ValueError(
+                f"FCR results for {day}: {len(values)} {area} prices for {product}"
+            )
+        start_hour, end_hour = (int(part) for part in product.split("_")[-2:])
         blocks.append(
-            FCRBlockPrice(_local(day, start_hour), _local(day, end_hour), price)
+            FCRBlockPrice(_local(day, start_hour), _local(day, end_hour), values.pop())
         )
     return tuple(sorted(blocks, key=lambda block: block.start))
 
