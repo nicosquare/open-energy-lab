@@ -10,7 +10,9 @@ from open_energy_lab.district_cooling import (
     ChillerGroup,
     Plant,
     Tank,
+    forecast_error,
     load_limiting,
+    mpc,
     perfect_forecast,
     price_threshold,
     replay,
@@ -87,3 +89,44 @@ def test_demand_charge_and_power_cap() -> None:
     assert (capped.total_kw <= cap + 1e-6).all() and capped.cap_excess_kw.sum() == pytest.approx(0.0, abs=1e-6)
     with pytest.raises(ValueError):
         perfect_forecast(plant, LOAD, 1.0, 0.1, 100.0, threads=11)
+
+
+def test_forecast_error_grows_with_lead_and_is_seeded() -> None:
+    errors = forecast_error(4000, 48, sigma_at_24h=0.1, seed=3)
+    assert errors.shape == (4000, 48)
+    assert errors[:, 23].std() == pytest.approx(0.1, rel=0.05)
+    assert errors[:, 0].std() < errors[:, 23].std() < errors[:, 47].std()
+    np.testing.assert_array_equal(errors, forecast_error(4000, 48, sigma_at_24h=0.1, seed=3))
+    assert not np.array_equal(errors, forecast_error(4000, 48, sigma_at_24h=0.1, seed=4))
+    np.testing.assert_array_equal(forecast_error(5, 24, sigma_at_24h=0.0), 0.0)
+
+
+def test_mpc_with_exact_forecast_matches_perfect_forecast() -> None:
+    # 12 h (06:00-18:00) keeps the toy MILP fast; the horizon covers all of it.
+    plant, load, hours, price = make_plant(), LOAD[6:18], HOURS[6:18], TOU[6:18]
+
+    def cost(trace) -> float:
+        return float((trace.total_kw * price).sum())
+
+    best = perfect_forecast(plant, load, 1.0, price, 100.0, final_soc_rth=0.0, mip_rel_gap=1e-2)
+    by_schedule = replay(plant, load, 1.0, best.tank_rt, 100.0, chillers_on=best.chillers_on)
+    policy = mpc(plant, load, 1.0, price, horizon_h=12, mip_rel_gap=1e-2)
+    by_mpc = replay(plant, load, 1.0, policy, 100.0)
+    assert len(policy.solve_seconds) == 12
+    assert cost(by_mpc) == pytest.approx(cost(by_schedule), rel=2e-2)
+    assert (by_mpc.tank_rt[hours >= 12] < 0.0).any()
+
+
+def test_mpc_cap_margin_absorbs_load_error() -> None:
+    plant, load, price = make_plant(), LOAD[6:18], np.full(12, 0.1)
+    cap = np.where((HOURS[6:18] >= 12) & (HOURS[6:18] < 16), 110.0, np.inf)
+    errors = forecast_error(12, 12, sigma_at_24h=0.1, seed=1)
+
+    def excess(margin: float) -> float:
+        policy = mpc(plant, load, 1.0, price, horizon_h=12, load_error=errors, power_cap_kw=cap, cap_margin_kw=margin, mip_rel_gap=1e-2)
+        trace = replay(plant, load, 1.0, policy, 100.0)
+        return float(np.clip(trace.total_kw - cap, 0.0, None).sum())
+
+    assert excess(20.0) < excess(0.0)
+    with pytest.raises(ValueError):
+        mpc(plant, load, 1.0, price, horizon_h=12, load_error=errors[:, :10])

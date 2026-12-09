@@ -1,4 +1,5 @@
-"""Tank controllers for the district-cooling plant: rule-based family and perfect-forecast MILP.
+"""Tank controllers for the district-cooling plant: rule-based family, perfect-forecast MILP and
+MPC (the same MILP on a receding horizon with load forecasts).
 
 Every controller returns tank requests (an array, or a policy ``(t, soc_rth) -> RT``) and,
 for the MILP, chiller staging; ``replay`` applies them, so all controllers are scored by
@@ -215,3 +216,80 @@ def perfect_forecast(
         status=status,
         solve_seconds=seconds,
     )
+
+
+def forecast_error(
+    n_issues: int, horizon_h: int, sigma_at_24h: float, rho: float = 0.95, seed: int = 0
+) -> np.ndarray:
+    """Multiplicative load-forecast errors, one row per forecast issue time, one column per lead.
+
+    Each row is a fresh AR(1) path over the lead time, ``e_k = rho e_(k-1) + w_k`` with
+    ``e_(-1) = 0``, so the error grows with lead time: about ``w``'s std at lead 0 and
+    ``sigma_at_24h`` at lead 23 (24 hours ahead). The forecast is ``load x (1 + e)``.
+    """
+
+    if not 0.0 <= rho < 1.0:
+        raise ValueError("rho must be in [0, 1)")
+    if sigma_at_24h < 0.0:
+        raise ValueError("sigma_at_24h must be non-negative")
+    # Var(e_23) = s^2 (1 - rho^48) / (1 - rho^2); pick s so that its std is sigma_at_24h.
+    step = sigma_at_24h * np.sqrt((1.0 - rho**2) / (1.0 - rho**48)) if rho > 0.0 else sigma_at_24h
+    shocks = np.random.default_rng(seed).normal(0.0, step, size=(n_issues, horizon_h))
+    errors = np.empty_like(shocks)
+    errors[:, 0] = shocks[:, 0]
+    for k in range(1, horizon_h):
+        errors[:, k] = rho * errors[:, k - 1] + shocks[:, k]
+    return errors
+
+
+def mpc(
+    plant: Plant,
+    load_rt,
+    temperature_factor,
+    price_per_kwh,
+    *,
+    horizon_h: int = 48,
+    load_error=None,
+    power_cap_kw=None,
+    cap_margin_kw: float = 0.0,
+    penalty_per_rth: float = 1e3,
+    penalty_per_kw: float = 1e3,
+    threads: int = 1,
+    mip_rel_gap: float = 1e-3,
+) -> Policy:
+    """MPC policy for ``replay``: each hour, solve ``perfect_forecast`` from the current stored
+    cooling over the next ``horizon_h`` hours (cut at the end of the data) and apply the first
+    hour's tank flow.
+
+    The load seen by the controller is ``load_rt x (1 + load_error[t, lead])`` (``None``: exact);
+    weather and prices are taken as known (tariffs are published). The tank may end the horizon
+    at any level. ``cap_margin_kw`` plans to ``power_cap_kw - cap_margin_kw`` to absorb forecast
+    error; ``replay`` then scores the true load. Solve times are kept in ``policy.solve_seconds``.
+    """
+
+    load = np.asarray(load_rt, dtype=float)
+    n_t = load.size
+    factor = np.broadcast_to(np.asarray(temperature_factor, dtype=float), load.shape)
+    price = np.broadcast_to(np.asarray(price_per_kwh, dtype=float), load.shape)
+    cap = None if power_cap_kw is None else np.broadcast_to(np.asarray(power_cap_kw, dtype=float), load.shape) - cap_margin_kw
+    if load_error is not None:
+        load_error = np.asarray(load_error, dtype=float)
+        if load_error.ndim != 2 or load_error.shape[1] < horizon_h:
+            raise ValueError("load_error needs one row per controlled hour and at least horizon_h columns")
+    s_min = plant.tank.soc_min * plant.tank.capacity_rth
+    solve_seconds: list[float] = []
+
+    def policy(t: int, soc_rth: float) -> float:
+        w = slice(t, min(t + horizon_h, n_t))
+        seen = load[w] if load_error is None else np.maximum(load[w] * (1.0 + load_error[t, : w.stop - t]), 0.0)
+        plan = perfect_forecast(
+            plant, seen, factor[w], price[w], soc_rth, final_soc_rth=s_min,
+            power_cap_kw=None if cap is None else cap[w],
+            penalty_per_rth=penalty_per_rth, penalty_per_kw=penalty_per_kw,
+            threads=threads, mip_rel_gap=mip_rel_gap,
+        )
+        solve_seconds.append(plan.solve_seconds)
+        return float(plan.tank_rt[0])
+
+    policy.solve_seconds = solve_seconds
+    return policy

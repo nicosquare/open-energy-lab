@@ -12,6 +12,7 @@ pytestmark = pytest.mark.notebook
 
 NOTEBOOK_PATH = Path("examples/district_cooling/plant_walkthrough.ipynb")
 CONTROLLERS_PATH = Path("examples/district_cooling/controllers_walkthrough.ipynb")
+MPC_PATH = Path("examples/district_cooling/mpc_walkthrough.ipynb")
 
 
 def test_plant_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, monkeypatch) -> None:
@@ -36,6 +37,17 @@ def test_controllers_notebook_executes_and_is_committed_without_outputs(tmp_path
         monkeypatch,
     )
 
+
+
+def test_mpc_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, monkeypatch) -> None:
+    _execute_with_checks(
+        MPC_PATH,
+        "assert 0.08 < errors[:, 23].std() < 0.12\n"
+        "assert (table['gap to perfect (%)'].drop('perfect forecast') > -1.0).all()\n"
+        "assert margins['excess over cap (kWh)'].iloc[-1] <= margins['excess over cap (kWh)'].iloc[0]",
+        tmp_path,
+        monkeypatch,
+    )
 
 def _execute_with_checks(path: Path, checks: str, tmp_path: Path, monkeypatch) -> None:
     import nbclient
