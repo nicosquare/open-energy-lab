@@ -68,6 +68,18 @@ def test_block_ending_at_24_ends_at_next_local_midnight_across_dst() -> None:
     assert (block.end.astimezone(UTC) - block.start.astimezone(UTC)).total_seconds() == 25 * 3600
 
 
+def test_a_tender_without_results_is_skipped_but_conflicting_prices_are_not() -> None:
+    header = ["PRODUCTNAME", "FRANCE_SETTLEMENTCAPACITY_PRICE_[EUR/MW]"]
+    empty_second_tender = _workbook([header, ["NEGPOS_00_04", 28.2], ["NEGPOS_00_04", "-"]])
+    two_prices = _workbook([header, ["NEGPOS_00_04", 28.2], ["NEGPOS_00_04", 30.0]])
+
+    (block,) = parse_fcr_cooperation_day(date(2023, 12, 4), empty_second_tender)
+
+    assert block.price_eur_per_mw == 28.2
+    with pytest.raises(ValueError, match="2 FRANCE prices"):
+        parse_fcr_cooperation_day(date(2023, 12, 4), two_prices)
+
+
 def test_missing_area_or_price_is_an_error() -> None:
     no_france = _workbook([["PRODUCTNAME", "GERMANY_SETTLEMENTCAPACITY_PRICE_[EUR/MW]"],
                            ["NEGPOS_00_04", 1.0]])
@@ -76,7 +88,7 @@ def test_missing_area_or_price_is_an_error() -> None:
 
     with pytest.raises(ValueError, match="FRANCE"):
         parse_fcr_cooperation_day(date(2024, 6, 1), no_france)
-    with pytest.raises(ValueError, match="NEGPOS_00_04"):
+    with pytest.raises(ValueError, match="0 FRANCE prices for NEGPOS_00_04"):
         parse_fcr_cooperation_day(date(2024, 6, 1), blank_price)
 
 
