@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from .controllers import (
     Schedule,
+    forecast_error,
     load_limiting,
+    mpc,
     perfect_forecast,
     price_threshold,
     time_only,
@@ -31,7 +33,9 @@ __all__ = [
     "Schedule",
     "Tank",
     "eir_temperature_factor",
+    "forecast_error",
     "load_limiting",
+    "mpc",
     "perfect_forecast",
     "price_threshold",
     "replay",
