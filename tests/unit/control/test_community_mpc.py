@@ -118,8 +118,7 @@ def test_study_size_day_solves_quickly_without_simultaneous_flows() -> None:
 
     plan = solve_community_mpc(problem, threads=1)
 
-    # 6 s on an idle host, 30 s on the shared server under load: a guard, not a benchmark
-    assert plan.solve_seconds < 120.0
+    assert plan.solve_seconds < 60.0  # about 5 s on an idle node: a guard, not a benchmark
     assert np.all(plan.reserve_kw[4:] >= 0) and plan.reserve_kw[4:].sum() > 500
     # with positive prices and losses, charging and discharging at once never pays
     assert np.max(np.minimum(plan.charge_kw, plan.discharge_kw)) < 1e-6
