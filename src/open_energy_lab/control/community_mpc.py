@@ -27,9 +27,10 @@ export price (sum x - s) - capacity price R / 1000 over decided blocks.
 The plan assumes zero net activation; delivery is replayed elsewhere.
 
 The model is assembled as sparse arrays and passed to HiGHS directly.
-Primal simplex is the default: 50 members over 40 h solve in about 6 s on
-one thread, against about 50 s with HiGHS's default dual simplex. With
-``offer_step_kw`` the problem is a MIP and took about 3 min for 50 members.
+Primal simplex is the default: 50 members over 40 h solved in about 6 s on
+one thread of an idle host (about 30 s under heavy load), against about 50 s
+with HiGHS's default dual simplex. With ``offer_step_kw`` the problem is a
+MIP and took about 3 min for 50 members.
 """
 
 from __future__ import annotations
