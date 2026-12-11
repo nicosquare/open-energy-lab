@@ -83,3 +83,44 @@ def test_pv_surplus_of_one_member_is_shared_with_the_others() -> None:
 def test_invalid_shapes_are_rejected() -> None:
     with pytest.raises(ValueError, match="pv"):
         solve_community_mpc(_problem(pv_kw=np.zeros((STEPS, 2))))
+
+
+def test_batteries_end_at_least_where_they_started_unless_told_otherwise() -> None:
+    held = solve_community_mpc(_problem())
+    released = solve_community_mpc(_problem(final_kwh_min=np.full(3, 1.0)))
+
+    assert np.all(held.stored_kwh[-1] >= 5.0 - 1e-6)
+    assert released.objective_eur <= held.objective_eur + 1e-9
+    assert released.stored_kwh[-1].sum() < held.stored_kwh[-1].sum()
+
+
+@pytest.mark.slow
+def test_study_size_day_solves_quickly_without_simultaneous_flows() -> None:
+    """50 members from 08:00 D-1 to 24:00 D: 160 steps, 4 fixed and 6 decided blocks."""
+
+    rng = np.random.default_rng(1)
+    steps, members = 160, 50
+    capacity = rng.choice([5.0, 10.0, 15.0], members)
+    hours = (8 + 0.25 * np.arange(steps)) % 24
+    sun = np.clip(np.sin((hours - 6) / 12 * np.pi), 0, None)
+    problem = CommunityMPCProblem(
+        batteries=[replace(_battery(c, min(c / 2, 6.0))) for c in capacity],
+        initial_kwh=0.5 * capacity,
+        load_kw=rng.uniform(0.2, 1.2, (steps, members)),
+        pv_kw=0.7 * np.outer(sun, rng.choice([3.0, 6.0, 9.0], members)),
+        import_price_eur_per_kwh=np.full(steps, 0.1361),
+        export_price_eur_per_kwh=np.full(steps, 0.011),
+        shared_price_eur_per_kwh=np.full(steps, 0.0437),
+        block_of_step=np.concatenate([np.repeat(np.arange(4), 16), np.repeat(np.arange(4, 10), 16)]),
+        capacity_price_eur_per_mw=rng.uniform(5, 40, 10),
+        fixed_reserve_kw=np.array([100.0] * 4 + [np.nan] * 6),
+    )
+
+    plan = solve_community_mpc(problem, threads=1)
+
+    # 6 s on an idle host, 30 s on the shared server under load: a guard, not a benchmark
+    assert plan.solve_seconds < 120.0
+    assert np.all(plan.reserve_kw[4:] >= 0) and plan.reserve_kw[4:].sum() > 500
+    # with positive prices and losses, charging and discharging at once never pays
+    assert np.max(np.minimum(plan.charge_kw, plan.discharge_kw)) < 1e-6
+    assert np.max(np.minimum(plan.import_kw, plan.export_kw)) < 1e-6
