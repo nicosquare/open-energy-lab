@@ -117,6 +117,15 @@ def test_mpc_with_exact_forecast_matches_perfect_forecast() -> None:
     assert (by_mpc.tank_rt[hours >= 12] < 0.0).any()
 
 
+def test_policy_staging_is_a_floor_raised_by_the_measured_load() -> None:
+    plant, load = make_plant(), np.array([60.0, 150.0, 60.0])
+    by_count = {0: 2, 1: 1, 2: 0}  # hour 1 asks for 1 unit but 150 RT needs 2
+    trace = replay(plant, load, 1.0, lambda t, soc: (0.0, by_count[t]), 0.0)
+    np.testing.assert_array_equal(trace.chillers_on, [2, 2, 1])
+    assert trace.unmet_rt.max() == 0.0
+    assert trace.total_kw[0] > replay(plant, load[:1], 1.0, lambda t, soc: 0.0, 0.0).total_kw[0]
+
+
 def test_mpc_cap_margin_absorbs_load_error() -> None:
     plant, load, price = make_plant(), LOAD[6:18], np.full(12, 0.1)
     cap = np.where((HOURS[6:18] >= 12) & (HOURS[6:18] < 16), 110.0, np.inf)
@@ -128,5 +137,7 @@ def test_mpc_cap_margin_absorbs_load_error() -> None:
         return float(np.clip(trace.total_kw - cap, 0.0, None).sum())
 
     assert excess(20.0) < excess(0.0)
+    errors = np.zeros_like(errors)
+    assert excess(0.0) == pytest.approx(0.0, abs=1e-6)  # exact forecast: the replay follows the plan's staging
     with pytest.raises(ValueError):
         mpc(plant, load, 1.0, price, horizon_h=12, load_error=errors[:, :10])

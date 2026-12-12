@@ -173,8 +173,10 @@ def replay(
 ) -> Replay:
     """Apply requested tank flows (and optional staging) hour by hour.
 
-    ``tank_rt`` is an array of requests or a policy ``tank_rt(t, soc_rth) -> float``
-    called each hour with the stored cooling at the start of the hour (closed loop).
+    ``tank_rt`` is an array of requests or a policy ``tank_rt(t, soc_rth)`` called each hour
+    with the stored cooling at the start of the hour (closed loop). A policy returns the tank
+    request, or ``(request, chillers)``: then at least ``chillers`` units run, more if the
+    measured load + charge needs them (the plan's staging, corrected for forecast error).
 
     Requests are clipped to tank limits and to the load (no discharge beyond load).
     Without ``chillers_on`` the fewest units that cover load + charge run. When the
@@ -207,12 +209,18 @@ def replay(
     running = np.zeros(n_t, dtype=int)
     soc = initial_soc_rth
     for t in range(n_t):
-        requested = float(policy(t, soc)) if policy else request[t]
+        planned = 0
+        if policy:
+            action = policy(t, soc)
+            requested, planned = (float(action[0]), int(action[1])) if isinstance(action, tuple) else (float(action), 0)
+        else:
+            requested = request[t]
         kept = soc * (1.0 - k.loss_per_hour)
         charge_room = max(0.0, min(k.max_charge_rt, (s_max - kept) / k.round_trip_efficiency))
         q = min(max(requested, -min(k.max_discharge_rt, kept - s_min, load[t])), charge_room)
         need = load[t] + q
-        n = int(staging[t]) if staging is not None else min(c.units, math.ceil(need / c.unit_capacity_rt - 1e-9))
+        fewest = min(c.units, math.ceil(need / c.unit_capacity_rt - 1e-9))
+        n = int(staging[t]) if staging is not None else max(min(planned, c.units), fewest)
         prod = min(need, n * c.unit_capacity_rt)
         if prod < need and q > 0.0:
             q -= min(q, need - prod)
