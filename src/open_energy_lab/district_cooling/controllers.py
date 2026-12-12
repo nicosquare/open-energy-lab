@@ -16,7 +16,8 @@ import numpy as np
 
 from .plant import Plant
 
-Policy = Callable[[int, float], float]
+# A policy maps (hour, stored cooling) to a tank request, or to (request, chillers to run).
+Policy = Callable[[int, float], "float | tuple[float, int]"]
 
 
 def _in_hours(hour_of_day, hours: Iterable[int]) -> np.ndarray:
@@ -259,7 +260,7 @@ def mpc(
 ) -> Policy:
     """MPC policy for ``replay``: each hour, solve ``perfect_forecast`` from the current stored
     cooling over the next ``horizon_h`` hours (cut at the end of the data) and apply the first
-    hour's tank flow.
+    hour's tank flow and chiller count (``replay`` adds units if the measured load needs them).
 
     The load seen by the controller is ``load_rt x (1 + load_error[t, lead])`` (``None``: exact);
     weather and prices are taken as known (tariffs are published). The tank may end the horizon
@@ -289,7 +290,7 @@ def mpc(
             threads=threads, mip_rel_gap=mip_rel_gap,
         )
         solve_seconds.append(plan.solve_seconds)
-        return float(plan.tank_rt[0])
+        return float(plan.tank_rt[0]), int(plan.chillers_on[0])
 
     policy.solve_seconds = solve_seconds
     return policy

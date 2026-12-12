@@ -44,7 +44,8 @@ def test_mpc_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, 
         MPC_PATH,
         "assert 0.08 < errors[:, 23].std() < 0.12\n"
         "assert (table['gap to perfect (%)'].drop('perfect forecast') > -1.0).all()\n"
-        "assert margins['excess over cap (kWh)'].iloc[-1] <= margins['excess over cap (kWh)'].iloc[0]",
+        "assert margins['excess over cap (kWh)'].iloc[-1] <= margins['excess over cap (kWh)'].iloc[0]\n"
+        "assert exact_excess < 1.0",
         tmp_path,
         monkeypatch,
     )
