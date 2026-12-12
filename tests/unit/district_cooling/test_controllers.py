@@ -147,7 +147,7 @@ def test_peak_floor_makes_a_lower_peak_free() -> None:
     plant, load = make_plant(), LOAD[:24]
     energy_only = perfect_forecast(plant, load, 1.0, 0.1, 100.0, mip_rel_gap=1e-6)
     floored = perfect_forecast(plant, load, 1.0, 0.1, 100.0, demand_charge_per_kw=50.0,
-                               peak_floor_kw={0: energy_only.total_kw.max() + 1.0}, mip_rel_gap=1e-6)
+                               peak_floor_kw={(0, 0): energy_only.total_kw.max() + 1.0}, mip_rel_gap=1e-6)
     assert floored.objective - 50.0 * (energy_only.total_kw.max() + 1.0) == pytest.approx(energy_only.objective, rel=2e-3)
 
 
@@ -173,3 +173,17 @@ def test_mpc_demand_charge_lowers_the_metered_peak() -> None:
     assert peak(50.0) < peak(0.0) - 1.0
     with pytest.raises(ValueError):
         mpc(plant, load, 1.0, price, billing_period=np.zeros(3))
+
+
+def test_window_demand_charge_lowers_the_window_peak_only() -> None:
+    plant, load = make_plant(), LOAD[:24]
+    window = np.where((HOURS[:24] >= 12) & (HOURS[:24] < 16), 0, -1)
+    energy_only = perfect_forecast(plant, load, 1.0, 0.1, 100.0, mip_rel_gap=1e-4)
+    charged = perfect_forecast(plant, load, 1.0, 0.1, 100.0, demand_charges=[(50.0, window)], mip_rel_gap=1e-4)
+    in_window = window == 0
+    assert charged.total_kw[in_window].max() < energy_only.total_kw[in_window].max() - 1.0
+    assert charged.objective == pytest.approx(
+        float(0.1 * charged.total_kw.sum() + 50.0 * charged.total_kw[in_window].max()), rel=1e-3)
+    policy = mpc(plant, load, 1.0, 0.1, horizon_h=6, demand_charges=[(50.0, window)], mip_rel_gap=1e-3)
+    by_mpc = replay(plant, load, 1.0, policy, 100.0)
+    assert by_mpc.total_kw[in_window].max() < energy_only.total_kw[in_window].max() - 1.0
