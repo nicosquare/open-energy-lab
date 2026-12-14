@@ -19,11 +19,14 @@ Constraints (dt = 0.25 h, T_min = 0.25 h, Gamma in hours):
   Gamma = 0 is the deterministic plan with RTE's 15-min energy rule only.
 * community netting (decision 12): shared s <= sum m, s <= sum x.
 * blocks with a fixed offer (already accepted, or R = 0 for self-consumption
-  only) take that value; the others are decided, optionally in whole
+  only) take that value, sum_i r[i,b] + u[b] = R[b]: ``u >= 0`` is the part the
+  batteries can no longer hold (after forecast errors moved the stored energy),
+  penalised per kW so the plan holds all it can; the others are decided, optionally in whole
   ``offer_step_kw`` steps (integer variables).
 
 Objective (EUR, minimised): import price (sum m - s) + shared price s -
-export price (sum x - s) - capacity price R / 1000 over decided blocks.
+export price (sum x - s) - capacity price R / 1000 over decided blocks +
+penalty u over fixed blocks.
 The plan assumes zero net activation; delivery is replayed elsewhere.
 
 The model is assembled as sparse arrays and passed to HiGHS directly.
@@ -65,12 +68,15 @@ class CommunityMPCProblem:
     gamma_hours: float = 0.0
     offer_step_kw: float | None = None
     final_kwh_min: np.ndarray | None = None  # default: the initial energy
+    # EUR per kW of a fixed offer not held; above any capacity price (EUR/MW / 1000) or energy value
+    unheld_penalty_eur_per_kw: float = 100.0
 
 
 @dataclass(frozen=True, slots=True)
 class CommunityMPCPlan:
     reserve_kw: np.ndarray  # (blocks,)
     member_reserve_kw: np.ndarray  # (blocks, members)
+    unheld_kw: np.ndarray  # (blocks,): fixed offer minus reserve_kw; zero for decided blocks
     charge_kw: np.ndarray  # (steps, members)
     discharge_kw: np.ndarray
     import_kw: np.ndarray
@@ -119,6 +125,8 @@ def _validated(problem: CommunityMPCProblem) -> dict[str, np.ndarray]:
         raise ValueError("inputs must be finite (fixed_reserve_kw may hold nan)")
     if not math.isfinite(problem.gamma_hours) or problem.gamma_hours < 0:
         raise ValueError("gamma_hours must be finite and non-negative")
+    if not math.isfinite(problem.unheld_penalty_eur_per_kw) or problem.unheld_penalty_eur_per_kw <= 0:
+        raise ValueError("unheld_penalty_eur_per_kw must be finite and positive")
     if problem.offer_step_kw is not None and not problem.offer_step_kw > 0:
         raise ValueError("offer_step_kw must be positive")
     return arrays
@@ -168,12 +176,13 @@ def solve_community_mpc(
     e_min = np.array([b.min_soc * b.capacity_kwh for b in bat])
     e_max = np.array([b.max_soc * b.capacity_kwh for b in bat])
     decided = np.flatnonzero(np.isnan(a["fixed"]))
+    fixed = np.flatnonzero(~np.isnan(a["fixed"]))
     integer = problem.offer_step_kw is not None and decided.size > 0
 
     # column layout: (steps, members) grids, then s, E, r, rmax, integer counts
     size = {"c": steps * members, "d": steps * members, "imp": steps * members,
             "exp": steps * members, "s": steps, "E": (steps + 1) * members,
-            "r": blocks * members, "rmax": blocks * members, "n": decided.size if integer else 0}
+            "r": blocks * members, "rmax": blocks * members, "u": fixed.size, "n": decided.size if integer else 0}
     offset = dict(zip(size, np.cumsum([0, *size.values()])[:-1]))
     n_cols = sum(size.values())
 
@@ -217,9 +226,9 @@ def solve_community_mpc(
         rows.add(np.zeros((blocks - 1) * members), np.inf, (rmax[1:], 1.0), (rmax[:-1], -1.0))
     for grid_col in (imp, exp):  # shared <= community import and export
         rows.add(np.full(steps, -np.inf), np.zeros(steps), (s_col, 1.0), (grid_col, -1.0))
-    fixed = np.flatnonzero(~np.isnan(a["fixed"]))
+    u = col("u", (fixed.size,))
     if fixed.size:
-        rows.add(a["fixed"][fixed], a["fixed"][fixed], (r[fixed], 1.0))
+        rows.add(a["fixed"][fixed], a["fixed"][fixed], (r[fixed], 1.0), (u, 1.0))
     if integer:
         zeros = np.zeros(decided.size)
         rows.add(zeros, zeros, (r[decided], 1.0),
@@ -230,6 +239,7 @@ def solve_community_mpc(
     cost[exp] = -STEP_HOURS * a["export"][:, None]
     cost[s_col] = STEP_HOURS * (a["shared"] - a["import"] + a["export"])
     cost[r[decided]] = -a["price"][decided, None] / 1000.0
+    cost[u] = problem.unheld_penalty_eur_per_kw
     lower, upper = np.zeros(n_cols), np.full(n_cols, np.inf)
     lower[E], upper[E] = np.broadcast_to(e_min, E.shape), np.broadcast_to(e_max, E.shape)
 
@@ -265,9 +275,12 @@ def solve_community_mpc(
         raise RuntimeError(f"community planner: HiGHS ended with {highs.modelStatusToString(status)}")
     x = np.asarray(highs.getSolution().col_value)
     member_reserve = x[r]
+    unheld = np.zeros(blocks)
+    unheld[fixed] = x[u]
     return CommunityMPCPlan(
         reserve_kw=member_reserve.sum(axis=1),
         member_reserve_kw=member_reserve,
+        unheld_kw=unheld,
         charge_kw=x[c],
         discharge_kw=x[d],
         import_kw=x[imp],
