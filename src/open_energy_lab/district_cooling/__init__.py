@@ -9,6 +9,7 @@ from .controllers import (
     mpc,
     perfect_forecast,
     price_threshold,
+    scenario_mpc,
     time_only,
     time_soc,
 )
@@ -38,6 +39,7 @@ __all__ = [
     "mpc",
     "perfect_forecast",
     "price_threshold",
+    "scenario_mpc",
     "replay",
     "scale_to_peak",
     "summary",

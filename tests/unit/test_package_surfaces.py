@@ -119,6 +119,7 @@ EXPECTED_EXPORTS = {
         "price_threshold",
         "replay",
         "scale_to_peak",
+        "scenario_mpc",
         "summary",
         "time_only",
         "time_soc",

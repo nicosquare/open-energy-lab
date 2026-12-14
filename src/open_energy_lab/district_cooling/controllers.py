@@ -328,3 +328,152 @@ def mpc(
     policy.solve_seconds = solve_seconds
     policy.observe = observe
     return policy
+
+
+def _scenario_plan(plant: Plant, loads, factor, price, initial_soc_rth: float, charges, peak_floor_kw,
+                   penalty_per_rth: float, threads: int, mip_rel_gap: float, integer_recourse: bool):
+    """First-hour (tank flow, chillers) that minimises the mean cost over load scenarios ``loads`` (K x H).
+
+    The first hour is shared by all scenarios (it is applied before the load is known); each scenario
+    plans its later hours on its own (chiller counts integer, or continuous if not
+    ``integer_recourse``: smaller, but it understates part-load cost on plants with few units). Each scenario pays every demand charge on its own peak, above ``peak_floor_kw``.
+    """
+
+    import pyomo.environ as pyo
+    from pyomo.contrib.appsi.solvers import Highs
+
+    c, k, a = plant.chillers, plant.tank, plant.auxiliaries
+    n_s, n_t = loads.shape
+    x, g = np.asarray(c.plr_points, dtype=float), np.asarray(c.power_fraction, dtype=float)
+    slopes = np.diff(g) / np.diff(x)
+    cuts = list(zip(g[:-1] - slopes * x[:-1], slopes))
+    s_min, s_max = k.soc_min * k.capacity_rth, k.soc_max * k.capacity_rth
+    billed = [(i, int(p)) for i, (_, per) in enumerate(charges) for p in sorted(set(per.tolist()) - {-1})]
+    S, T = range(n_s), range(n_t)
+
+    m = pyo.ConcreteModel()
+    m.n0 = pyo.Var(domain=pyo.NonNegativeIntegers, bounds=(0, c.units))
+    m.ch0 = pyo.Var(bounds=(0, k.max_charge_rt))
+    m.dis0 = pyo.Var(bounds=(0, min(k.max_discharge_rt, float(loads[:, 0].min()))))
+    m.n = pyo.Var(S, T, domain=pyo.NonNegativeIntegers if integer_recourse else pyo.NonNegativeReals, bounds=(0, c.units))
+    m.p = pyo.Var(S, T, domain=pyo.NonNegativeReals)
+    m.ch = pyo.Var(S, T, bounds=(0, k.max_charge_rt))
+    m.dis = pyo.Var(S, T, bounds=lambda _, s, t: (0, min(k.max_discharge_rt, loads[s, t])))
+    m.byp = pyo.Var(S, T, domain=pyo.NonNegativeReals)
+    m.unmet = pyo.Var(S, T, domain=pyo.NonNegativeReals)
+    m.soc = pyo.Var(S, T, bounds=(s_min, s_max))
+    m.ckw = pyo.Var(S, T, domain=pyo.NonNegativeReals)
+    m.peak = pyo.Var(S, billed, bounds=lambda _, s, i, p: (peak_floor_kw.get((i, p), 0.0), None))
+
+    def kw(m, s, t):
+        return m.ckw[s, t] + a.kw_per_rt * m.p[s, t] + a.base_kw
+
+    m.shared = pyo.ConstraintList()
+    for s in S:
+        m.shared.add(m.n[s, 0] == m.n0)
+        m.shared.add(m.ch[s, 0] == m.ch0)
+        m.shared.add(m.dis[s, 0] == m.dis0)
+    m.balance = pyo.Constraint(S, T, rule=lambda m, s, t: m.p[s, t] + m.unmet[s, t]
+                               == loads[s, t] + m.ch[s, t] - m.dis[s, t] + m.byp[s, t])
+    m.p_max = pyo.Constraint(S, T, rule=lambda m, s, t: m.p[s, t] <= c.unit_capacity_rt * m.n[s, t])
+    m.p_min = pyo.Constraint(S, T, rule=lambda m, s, t: m.p[s, t] >= c.min_plr * c.unit_capacity_rt * m.n[s, t])
+    m.curve = pyo.Constraint(
+        S, T, range(len(cuts)),
+        rule=lambda m, s, t, j: m.ckw[s, t] >= c.rated_kw_per_rt * factor[t]
+        * (cuts[j][0] * c.unit_capacity_rt * m.n[s, t] + cuts[j][1] * m.p[s, t]),
+    )
+    m.store = pyo.Constraint(
+        S, T, rule=lambda m, s, t: m.soc[s, t] == (1.0 - k.loss_per_hour) * (initial_soc_rth if t == 0 else m.soc[s, t - 1])
+        + k.round_trip_efficiency * m.ch[s, t] - m.dis[s, t],
+    )
+    m.peak_def = pyo.Constraint(
+        [(s, i, t) for s in S for i, (_, per) in enumerate(charges) for t in T if per[t] != -1],
+        rule=lambda m, s, i, t: m.peak[s, i, int(charges[i][1][t])] >= kw(m, s, t),
+    )
+    m.cost = pyo.Objective(
+        expr=sum(sum(price[t] * kw(m, s, t) + penalty_per_rth * m.unmet[s, t] for t in T)
+                 + sum(charges[i][0] * m.peak[s, i, p] for i, p in billed) for s in S) / n_s,
+        sense=pyo.minimize,
+    )
+    solver = Highs()
+    solver.config.load_solution = False
+    solver.highs_options.update({"threads": threads, "mip_rel_gap": mip_rel_gap})
+    start = time.perf_counter()
+    result = solver.solve(m)
+    seconds = time.perf_counter() - start
+    if result.best_feasible_objective is None:
+        raise RuntimeError(f"no feasible scenario plan (termination: {result.termination_condition})")
+    result.solution_loader.load_vars()
+    return pyo.value(m.ch0) - pyo.value(m.dis0), int(round(pyo.value(m.n0))), seconds
+
+
+def scenario_mpc(
+    plant: Plant,
+    load_rt,
+    temperature_factor,
+    price_per_kwh,
+    *,
+    scenarios: int,
+    sigma_at_24h: float,
+    rho: float = 0.95,
+    horizon_h: int = 48,
+    load_error=None,
+    max_load_rt: float = np.inf,
+    demand_charge_per_kw: float = 0.0,
+    billing_period=None,
+    demand_charges=None,
+    penalty_per_rth: float = 1e3,
+    threads: int = 1,
+    mip_rel_gap: float = 1e-3,
+    integer_recourse: bool = True,
+    seed: int = 0,
+) -> Policy:
+    """Scenario-based MPC (sample average approximation of the expected cost) for ``replay``.
+
+    Each hour the controller has the same point forecast as ``mpc`` (``load_rt x (1 + load_error[t])``)
+    and draws ``scenarios`` load paths around it with ``forecast_error(sigma_at_24h, rho)`` (capped at
+    ``max_load_rt``). It chooses the first hour's tank flow and chiller count, shared by all paths, that
+    minimise the mean cost over the paths; each path re-plans its later hours. Demand charges work as in
+    ``mpc``: each path pays only for raising the peak metered so far. No power caps (use ``mpc``).
+    """
+
+    if scenarios < 1:
+        raise ValueError("scenarios must be at least 1")
+    load = np.asarray(load_rt, dtype=float)
+    n_t = load.size
+    factor = np.broadcast_to(np.asarray(temperature_factor, dtype=float), load.shape)
+    price = np.broadcast_to(np.asarray(price_per_kwh, dtype=float), load.shape)
+    if load_error is not None:
+        load_error = np.asarray(load_error, dtype=float)
+        if load_error.ndim != 2 or load_error.shape[1] < horizon_h:
+            raise ValueError("load_error needs one row per controlled hour and at least horizon_h columns")
+    period = np.zeros(n_t, dtype=int) if billing_period is None else np.asarray(billing_period, dtype=int)
+    if period.shape != load.shape:
+        raise ValueError("billing_period must match load_rt")
+    charges = [(demand_charge_per_kw, period)] + [
+        (float(r), np.broadcast_to(np.asarray(p, dtype=int), load.shape)) for r, p in (demand_charges or [])
+    ]
+    metered: dict[tuple[int, int], float] = {}
+    solve_seconds: list[float] = []
+
+    def policy(t: int, soc_rth: float) -> tuple[float, int]:
+        w = slice(t, min(t + horizon_h, n_t))
+        h = w.stop - t
+        point = load[w] if load_error is None else np.maximum(load[w] * (1.0 + load_error[t, :h]), 0.0)
+        spread = forecast_error(scenarios, h, sigma_at_24h, rho, seed=seed * 1_000_003 + t)
+        paths = np.clip(point * (1.0 + spread), 0.0, max_load_rt)
+        q, n, seconds = _scenario_plan(plant, paths, factor[w], price[w], soc_rth,
+                                       [(r, per[w]) for r, per in charges], metered,
+                                       penalty_per_rth, threads, mip_rel_gap, integer_recourse)
+        solve_seconds.append(seconds)
+        return q, n
+
+    def observe(t: int, kw: float) -> None:
+        for i, (_, per) in enumerate(charges):
+            if per[t] != -1:
+                key = (i, int(per[t]))
+                metered[key] = max(metered.get(key, 0.0), kw)
+
+    policy.solve_seconds = solve_seconds
+    policy.observe = observe
+    return policy
