@@ -123,3 +123,14 @@ def test_study_size_day_solves_quickly_without_simultaneous_flows() -> None:
     # with positive prices and losses, charging and discharging at once never pays
     assert np.max(np.minimum(plan.charge_kw, plan.discharge_kw)) < 1e-6
     assert np.max(np.minimum(plan.import_kw, plan.export_kw)) < 1e-6
+
+
+def test_a_fixed_offer_the_batteries_cannot_hold_is_reported_not_infeasible() -> None:
+    # 0.5 kWh above the floor holds 0.5 * 0.95 / 0.25 = 1.9 kW for 15 min, not the 4 kW already sold
+    plan = solve_community_mpc(_problem(members=1, initial_kwh=np.array([1.5]),
+                                        final_kwh_min=np.array([1.0]), fixed=(4.0, 0.0)))
+
+    assert plan.member_reserve_kw[0, 0] == pytest.approx(1.9, abs=1e-6)
+    assert plan.unheld_kw == pytest.approx([4.0 - 1.9, 0.0], abs=1e-6)
+    held = solve_community_mpc(_problem(fixed=(2.0, np.nan)))
+    assert np.all(held.unheld_kw == 0.0) and held.reserve_kw[0] == pytest.approx(2.0)
