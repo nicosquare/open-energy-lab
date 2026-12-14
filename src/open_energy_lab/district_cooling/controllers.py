@@ -105,6 +105,8 @@ def perfect_forecast(
     final_soc_rth: float | None = None,
     demand_charge_per_kw: float = 0.0,
     billing_period=None,
+    demand_charges=None,
+    peak_floor_kw=None,
     power_cap_kw=None,
     penalty_per_rth: float = 1e3,
     penalty_per_kw: float = 1e3,
@@ -115,6 +117,10 @@ def perfect_forecast(
     """Cost-optimal staging and tank flows with load, weather and prices known in advance.
 
     Minimises energy cost + ``demand_charge_per_kw`` x the peak kW of each billing period
+    + for each ``(rate, period)`` in ``demand_charges``, rate x the peak kW of each of its periods
+    (period -1: hour not billed by that charge, e.g. a peak-window charge). Charges are numbered
+    0 (the ``demand_charge_per_kw`` one) then 1, 2, ...; ``peak_floor_kw`` maps
+    ``(charge, period)`` to kW already metered, so only a higher peak costs more.
     + penalties on unmet cooling and on kW above ``power_cap_kw`` (DR caps; ``inf`` or
     ``nan`` where there is no cap). Chiller power is exact for the replay's model: with
     ``n`` equally loaded units, ``n C k f g(P / nC)`` is the perspective of the convex
@@ -144,7 +150,10 @@ def perfect_forecast(
     s_min, s_max = k.soc_min * k.capacity_rth, k.soc_max * k.capacity_rth
     final = initial_soc_rth if final_soc_rth is None else final_soc_rth
     capped = [t for t in range(n_t) if np.isfinite(cap[t])]
-    periods = sorted(set(period.tolist()))
+    charges = [(demand_charge_per_kw, period)] + [
+        (float(r), np.broadcast_to(np.asarray(p, dtype=int), load.shape)) for r, p in (demand_charges or [])
+    ]
+    billed = [(i, int(p)) for i, (_, per) in enumerate(charges) for p in sorted(set(per.tolist()) - {-1})]
 
     m = pyo.ConcreteModel()
     T = range(n_t)
@@ -157,7 +166,8 @@ def perfect_forecast(
     m.soc = pyo.Var(T, bounds=(s_min, s_max))
     m.ckw = pyo.Var(T, domain=pyo.NonNegativeReals)
     m.excess = pyo.Var(capped, domain=pyo.NonNegativeReals)
-    m.peak = pyo.Var(periods, domain=pyo.NonNegativeReals)
+    floor = peak_floor_kw or {}
+    m.peak = pyo.Var(billed, domain=pyo.NonNegativeReals, bounds=lambda _, i, p: (floor.get((i, p), 0.0), None))
 
     def kw(t):
         return m.ckw[t] + a.kw_per_rt * m.p[t] + a.base_kw
@@ -176,11 +186,14 @@ def perfect_forecast(
         + k.round_trip_efficiency * m.ch[t] - m.dis[t],
     )
     m.final = pyo.Constraint(expr=m.soc[n_t - 1] >= final)
-    m.peak_def = pyo.Constraint(T, rule=lambda m, t: m.peak[period[t]] >= kw(t))
+    m.peak_def = pyo.Constraint(
+        [(i, t) for i, (_, per) in enumerate(charges) for t in T if per[t] != -1],
+        rule=lambda m, i, t: m.peak[i, int(charges[i][1][t])] >= kw(t),
+    )
     m.cap = pyo.Constraint(capped, rule=lambda m, t: kw(t) <= cap[t] + m.excess[t])
     m.cost = pyo.Objective(
         expr=sum(price[t] * kw(t) + penalty_per_rth * m.unmet[t] for t in T)
-        + demand_charge_per_kw * sum(m.peak[p] for p in periods)
+        + sum(charges[i][0] * m.peak[i, p] for i, p in billed)
         + penalty_per_kw * sum(m.excess[t] for t in capped),
         sense=pyo.minimize,
     )
@@ -251,6 +264,9 @@ def mpc(
     *,
     horizon_h: int = 48,
     load_error=None,
+    demand_charge_per_kw: float = 0.0,
+    billing_period=None,
+    demand_charges=None,
     power_cap_kw=None,
     cap_margin_kw: float = 0.0,
     penalty_per_rth: float = 1e3,
@@ -265,7 +281,9 @@ def mpc(
     The load seen by the controller is ``load_rt x (1 + load_error[t, lead])`` (``None``: exact);
     weather and prices are taken as known (tariffs are published). The tank may end the horizon
     at any level. ``cap_margin_kw`` plans to ``power_cap_kw - cap_margin_kw`` to absorb forecast
-    error; ``replay`` then scores the true load. Solve times are kept in ``policy.solve_seconds``.
+    error; ``replay`` then scores the true load. With demand charges (as in ``perfect_forecast``),
+    each plan pays only for raising a billing period's metered peak so far (``replay`` reports the metered kW through
+    ``policy.observe``). Solve times are kept in ``policy.solve_seconds``.
     """
 
     load = np.asarray(load_rt, dtype=float)
@@ -277,14 +295,23 @@ def mpc(
         load_error = np.asarray(load_error, dtype=float)
         if load_error.ndim != 2 or load_error.shape[1] < horizon_h:
             raise ValueError("load_error needs one row per controlled hour and at least horizon_h columns")
+    period = np.zeros(n_t, dtype=int) if billing_period is None else np.asarray(billing_period, dtype=int)
+    if period.shape != load.shape:
+        raise ValueError("billing_period must match load_rt")
     s_min = plant.tank.soc_min * plant.tank.capacity_rth
     solve_seconds: list[float] = []
+    charges = [(demand_charge_per_kw, period)] + [
+        (float(r), np.broadcast_to(np.asarray(p, dtype=int), load.shape)) for r, p in (demand_charges or [])
+    ]
+    metered: dict[tuple[int, int], float] = {}
 
     def policy(t: int, soc_rth: float) -> float:
         w = slice(t, min(t + horizon_h, n_t))
         seen = load[w] if load_error is None else np.maximum(load[w] * (1.0 + load_error[t, : w.stop - t]), 0.0)
         plan = perfect_forecast(
             plant, seen, factor[w], price[w], soc_rth, final_soc_rth=s_min,
+            demand_charge_per_kw=demand_charge_per_kw, billing_period=period[w],
+            demand_charges=[(r, per[w]) for r, per in charges[1:]], peak_floor_kw=metered,
             power_cap_kw=None if cap is None else cap[w],
             penalty_per_rth=penalty_per_rth, penalty_per_kw=penalty_per_kw,
             threads=threads, mip_rel_gap=mip_rel_gap,
@@ -292,5 +319,12 @@ def mpc(
         solve_seconds.append(plan.solve_seconds)
         return float(plan.tank_rt[0]), int(plan.chillers_on[0])
 
+    def observe(t: int, kw: float) -> None:
+        for i, (_, per) in enumerate(charges):
+            if per[t] != -1:
+                key = (i, int(per[t]))
+                metered[key] = max(metered.get(key, 0.0), kw)
+
     policy.solve_seconds = solve_seconds
+    policy.observe = observe
     return policy

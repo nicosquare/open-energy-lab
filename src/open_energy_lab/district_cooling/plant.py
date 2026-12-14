@@ -177,6 +177,8 @@ def replay(
     with the stored cooling at the start of the hour (closed loop). A policy returns the tank
     request, or ``(request, chillers)``: then at least ``chillers`` units run, more if the
     measured load + charge needs them (the plan's staging, corrected for forecast error).
+    A policy with an ``observe(t, kw)`` method is told each hour's metered plant kW (e.g. to
+    track the billing-period peak for a demand charge).
 
     Requests are clipped to tank limits and to the load (no discharge beyond load).
     Without ``chillers_on`` the fewest units that cover load + charge run. When the
@@ -239,6 +241,8 @@ def replay(
         out["ckw"][t] = c.electric_kw(n, plr, float(factor[t]))
         out["akw"][t] = plant.auxiliaries.kw_per_rt * prod + plant.auxiliaries.base_kw
         running[t] = n
+        if policy is not None and hasattr(policy, "observe"):
+            policy.observe(t, out["ckw"][t] + out["akw"][t])
 
     return Replay(
         load_rt=load,
