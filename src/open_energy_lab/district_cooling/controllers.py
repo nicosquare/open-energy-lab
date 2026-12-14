@@ -273,6 +273,7 @@ def mpc(
     penalty_per_kw: float = 1e3,
     threads: int = 1,
     mip_rel_gap: float = 1e-3,
+    time_limit_s: float | None = None,
 ) -> Policy:
     """MPC policy for ``replay``: each hour, solve ``perfect_forecast`` from the current stored
     cooling over the next ``horizon_h`` hours (cut at the end of the data) and apply the first
@@ -283,7 +284,8 @@ def mpc(
     at any level. ``cap_margin_kw`` plans to ``power_cap_kw - cap_margin_kw`` to absorb forecast
     error; ``replay`` then scores the true load. With demand charges (as in ``perfect_forecast``),
     each plan pays only for raising a billing period's metered peak so far (``replay`` reports the metered kW through
-    ``policy.observe``). Solve times are kept in ``policy.solve_seconds``.
+    ``policy.observe``). ``time_limit_s`` caps each hourly solve; the best plan found by then is applied.
+    Solve times are kept in ``policy.solve_seconds``.
     """
 
     load = np.asarray(load_rt, dtype=float)
@@ -314,7 +316,7 @@ def mpc(
             demand_charges=[(r, per[w]) for r, per in charges[1:]], peak_floor_kw=metered,
             power_cap_kw=None if cap is None else cap[w],
             penalty_per_rth=penalty_per_rth, penalty_per_kw=penalty_per_kw,
-            threads=threads, mip_rel_gap=mip_rel_gap,
+            threads=threads, mip_rel_gap=mip_rel_gap, time_limit_s=time_limit_s,
         )
         solve_seconds.append(plan.solve_seconds)
         return float(plan.tank_rt[0]), int(plan.chillers_on[0])
@@ -331,7 +333,8 @@ def mpc(
 
 
 def _scenario_plan(plant: Plant, loads, factor, price, initial_soc_rth: float, charges, peak_floor_kw,
-                   penalty_per_rth: float, threads: int, mip_rel_gap: float, integer_recourse: bool):
+                   penalty_per_rth: float, threads: int, mip_rel_gap: float, integer_recourse: bool,
+                   time_limit_s: float | None = None):
     """First-hour (tank flow, chillers) that minimises the mean cost over load scenarios ``loads`` (K x H).
 
     The first hour is shared by all scenarios (it is applied before the load is known); each scenario
@@ -398,6 +401,8 @@ def _scenario_plan(plant: Plant, loads, factor, price, initial_soc_rth: float, c
     solver = Highs()
     solver.config.load_solution = False
     solver.highs_options.update({"threads": threads, "mip_rel_gap": mip_rel_gap})
+    if time_limit_s is not None:
+        solver.config.time_limit = time_limit_s
     start = time.perf_counter()
     result = solver.solve(m)
     seconds = time.perf_counter() - start
@@ -425,6 +430,7 @@ def scenario_mpc(
     penalty_per_rth: float = 1e3,
     threads: int = 1,
     mip_rel_gap: float = 1e-3,
+    time_limit_s: float | None = None,
     integer_recourse: bool = True,
     seed: int = 0,
 ) -> Policy:
@@ -435,6 +441,7 @@ def scenario_mpc(
     ``max_load_rt``). It chooses the first hour's tank flow and chiller count, shared by all paths, that
     minimise the mean cost over the paths; each path re-plans its later hours. Demand charges work as in
     ``mpc``: each path pays only for raising the peak metered so far. No power caps (use ``mpc``).
+    ``time_limit_s`` caps each hourly solve, as in ``mpc``.
     """
 
     if scenarios < 1:
@@ -464,7 +471,7 @@ def scenario_mpc(
         paths = np.clip(point * (1.0 + spread), 0.0, max_load_rt)
         q, n, seconds = _scenario_plan(plant, paths, factor[w], price[w], soc_rth,
                                        [(r, per[w]) for r, per in charges], metered,
-                                       penalty_per_rth, threads, mip_rel_gap, integer_recourse)
+                                       penalty_per_rth, threads, mip_rel_gap, integer_recourse, time_limit_s)
         solve_seconds.append(seconds)
         return q, n
 

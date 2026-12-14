@@ -193,9 +193,9 @@ def test_window_demand_charge_lowers_the_window_peak_only() -> None:
 def test_scenario_mpc_with_identical_paths_matches_mpc() -> None:
     # sigma 0: every path is the point forecast, so the scenario plan is the deterministic plan
     plant, load, price = make_plant(), LOAD[:36], np.full(36, 0.1)
-    det = replay(plant, load[:24], 1.0, mpc(plant, load, 1.0, price, horizon_h=12, mip_rel_gap=1e-4), 100.0)
+    det = replay(plant, load[:24], 1.0, mpc(plant, load, 1.0, price, horizon_h=12, mip_rel_gap=1e-4, time_limit_s=60.0), 100.0)
     sce = replay(plant, load[:24], 1.0, scenario_mpc(plant, load, 1.0, price, scenarios=3, sigma_at_24h=0.0,
-                                                    horizon_h=12, mip_rel_gap=1e-4), 100.0)
+                                                    horizon_h=12, mip_rel_gap=1e-4, time_limit_s=60.0), 100.0)
     assert sce.total_kw.sum() == pytest.approx(det.total_kw.sum(), rel=1e-3)
     with pytest.raises(ValueError):
         scenario_mpc(plant, load, 1.0, price, scenarios=0, sigma_at_24h=0.1)
