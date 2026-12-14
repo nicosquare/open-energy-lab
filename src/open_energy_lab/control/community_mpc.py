@@ -23,6 +23,9 @@ Constraints (dt = 0.25 h, T_min = 0.25 h, Gamma in hours):
   batteries can no longer hold (after forecast errors moved the stored energy),
   penalised per kW so the plan holds all it can; the others are decided, optionally in whole
   ``offer_step_kw`` steps (integer variables).
+* reserve margin delta[b] in [0, 1): the batteries keep headroom for the held
+  capacity r / (1 - delta) and sell r, so every r term above (and rmax >= r)
+  is scaled by 1 / (1 - delta) (fixed-margin policies of the study).
 
 Objective (EUR, minimised): import price (sum m - s) + shared price s -
 export price (sum x - s) - capacity price R / 1000 over decided blocks +
@@ -70,6 +73,7 @@ class CommunityMPCProblem:
     final_kwh_min: np.ndarray | None = None  # default: the initial energy
     # EUR per kW of a fixed offer not held; above any capacity price (EUR/MW / 1000) or energy value
     unheld_penalty_eur_per_kw: float = 100.0
+    reserve_margin: np.ndarray | None = None  # (blocks,) share of held capacity not sold; default 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +114,8 @@ def _validated(problem: CommunityMPCProblem) -> dict[str, np.ndarray]:
         "price": np.asarray(problem.capacity_price_eur_per_mw, dtype=float),
         "fixed": np.asarray(problem.fixed_reserve_kw, dtype=float),
     }
+    margin = problem.reserve_margin
+    arrays["margin"] = np.zeros(arrays["price"].shape) if margin is None else np.asarray(margin, dtype=float)
     final = problem.final_kwh_min
     arrays["final"] = arrays["initial"] if final is None else np.asarray(final, dtype=float)
     expected = {"pv": (steps, n), "initial": (n,), "final": (n,), "import": (steps,),
@@ -120,6 +126,8 @@ def _validated(problem: CommunityMPCProblem) -> dict[str, np.ndarray]:
     blocks = arrays["price"].shape
     if arrays["fixed"].shape != blocks or arrays["block"].min() < 0 or arrays["block"].max() >= blocks[0]:
         raise ValueError("block_of_step must index capacity_price and fixed_reserve_kw")
+    if arrays["margin"].shape != blocks or not np.all((arrays["margin"] >= 0) & (arrays["margin"] < 1)):
+        raise ValueError("reserve_margin must be (blocks,) in [0, 1)")
     finite = [v for k, v in arrays.items() if k != "fixed"]
     if not all(np.isfinite(v).all() for v in finite):
         raise ValueError("inputs must be finite (fixed_reserve_kw may hold nan)")
@@ -194,6 +202,8 @@ def solve_community_mpc(
     r, rmax = col("r", (blocks, members)), col("rmax", (blocks, members))
     r_t = r[a["block"]]  # reserve column of each step's block, (steps, members)
     rmax_t = rmax[a["block"]]
+    held = 1.0 / (1.0 - a["margin"])  # held capacity per kW sold, (blocks,)
+    held_t = np.broadcast_to(held[a["block"]][:, None], (steps, members))
 
     rows = _Rows()
     rows.add((a["pv"] - a["load"]).ravel(), (a["pv"] - a["load"]).ravel(),
@@ -206,9 +216,9 @@ def solve_community_mpc(
     rows.add(np.minimum(a["final"], e_max), np.inf, (E[-1], 1.0))
     grid = (steps, members)
     rows.add(np.full(steps * members, -np.inf), np.broadcast_to(p_dis, grid).ravel(),
-             (d, 1.0), (c, -1.0), (r_t, 1.0))
+             (d, 1.0), (c, -1.0), (r_t, held_t))
     rows.add(np.full(steps * members, -np.inf), np.broadcast_to(p_ch, grid).ravel(),
-             (c, 1.0), (d, -1.0), (r_t, 1.0))
+             (c, 1.0), (d, -1.0), (r_t, held_t))
     budget = np.minimum(problem.gamma_hours, (np.arange(steps) + 1) * STEP_HOURS)[:, None]
     # Energy at the start of every step, and at its end where the next step is in
     # another block (or there is none); elsewhere the next start row is as strict.
@@ -216,12 +226,12 @@ def solve_community_mpc(
     for edge, at in ((E[:-1], slice(None)), (E[1:], last)):
         k = edge[at].shape[0]
         rows.add(np.broadcast_to(e_min, (k, members)).ravel(), np.inf, (edge[at], 1.0),
-                 (r_t[at], np.broadcast_to(-MINIMUM_HOLD_HOURS / eta_d, (k, members))),
+                 (r_t[at], -MINIMUM_HOLD_HOURS * held_t[at] / eta_d),
                  (rmax_t[at], -budget[at] / eta_d))
         rows.add(np.full(k * members, -np.inf), np.broadcast_to(e_max, (k, members)).ravel(),
-                 (edge[at], 1.0), (r_t[at], np.broadcast_to(MINIMUM_HOLD_HOURS * eta_c, (k, members))),
+                 (edge[at], 1.0), (r_t[at], MINIMUM_HOLD_HOURS * held_t[at] * eta_c),
                  (rmax_t[at], budget[at] * eta_c))
-    rows.add(np.zeros(blocks * members), np.inf, (rmax, 1.0), (r, -1.0))
+    rows.add(np.zeros(blocks * members), np.inf, (rmax, 1.0), (r, -np.broadcast_to(held[:, None], r.shape)))
     if blocks > 1:
         rows.add(np.zeros((blocks - 1) * members), np.inf, (rmax[1:], 1.0), (rmax[:-1], -1.0))
     for grid_col in (imp, exp):  # shared <= community import and export
