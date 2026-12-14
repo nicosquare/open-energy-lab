@@ -46,7 +46,8 @@ def test_mpc_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, 
         "assert (table['gap to perfect (%)'].drop('perfect forecast') > -1.0).all()\n"
         "assert margins['excess over cap (kWh)'].iloc[-1] <= margins['excess over cap (kWh)'].iloc[0]\n"
         "assert exact_excess < 1.0\n"
-        "assert demand_table.loc['MPC, charge 5', 'peak kW'] < demand_table.loc['MPC, charge 0', 'peak kW']",
+        "assert demand_table.loc['MPC, charge 5', 'peak kW'] < demand_table.loc['MPC, charge 0', 'peak kW']\n"
+        "assert scenario_mean.loc['scenario MPC, K=2', 'bill with charge'] < scenario_mean.loc['MPC', 'bill with charge']",
         tmp_path,
         monkeypatch,
     )

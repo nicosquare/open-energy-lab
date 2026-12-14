@@ -13,6 +13,7 @@ from open_energy_lab.district_cooling import (
     forecast_error,
     load_limiting,
     mpc,
+    scenario_mpc,
     perfect_forecast,
     price_threshold,
     replay,
@@ -187,3 +188,32 @@ def test_window_demand_charge_lowers_the_window_peak_only() -> None:
     policy = mpc(plant, load, 1.0, 0.1, horizon_h=6, demand_charges=[(50.0, window)], mip_rel_gap=1e-3)
     by_mpc = replay(plant, load, 1.0, policy, 100.0)
     assert by_mpc.total_kw[in_window].max() < energy_only.total_kw[in_window].max() - 1.0
+
+
+def test_scenario_mpc_with_identical_paths_matches_mpc() -> None:
+    # sigma 0: every path is the point forecast, so the scenario plan is the deterministic plan
+    plant, load, price = make_plant(), LOAD[:36], np.full(36, 0.1)
+    det = replay(plant, load[:24], 1.0, mpc(plant, load, 1.0, price, horizon_h=12, mip_rel_gap=1e-4, time_limit_s=60.0), 100.0)
+    sce = replay(plant, load[:24], 1.0, scenario_mpc(plant, load, 1.0, price, scenarios=3, sigma_at_24h=0.0,
+                                                    horizon_h=12, mip_rel_gap=1e-4, time_limit_s=60.0), 100.0)
+    assert sce.total_kw.sum() == pytest.approx(det.total_kw.sum(), rel=1e-3)
+    with pytest.raises(ValueError):
+        scenario_mpc(plant, load, 1.0, price, scenarios=0, sigma_at_24h=0.1)
+    with pytest.raises(ValueError):
+        scenario_mpc(plant, load, 1.0, price, scenarios=2, sigma_at_24h=0.1, billing_period=np.zeros(3))
+
+
+@pytest.mark.slow
+def test_scenario_mpc_lowers_the_demand_charge_bill_under_forecast_error() -> None:
+    # seeded case: 20 % error, a demand charge; planning against 10 paths beats trusting one forecast
+    plant, load, price = make_plant(), LOAD[:36], np.full(36, 0.1)
+    err = forecast_error(36, 12, 0.2, 0.95, seed=0)
+
+    def bill(policy) -> float:
+        kw = replay(plant, load[:24], 1.0, policy, 100.0).total_kw
+        return float(0.1 * kw.sum() + 50.0 * kw.max())
+
+    det = bill(mpc(plant, load, 1.0, price, horizon_h=12, load_error=err, demand_charge_per_kw=50.0, mip_rel_gap=1e-3))
+    sce = bill(scenario_mpc(plant, load, 1.0, price, scenarios=10, sigma_at_24h=0.2, horizon_h=12, load_error=err,
+                            demand_charge_per_kw=50.0, mip_rel_gap=1e-3, seed=0))
+    assert sce < det - 50.0
