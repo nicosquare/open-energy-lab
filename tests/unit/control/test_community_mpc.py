@@ -134,3 +134,14 @@ def test_a_fixed_offer_the_batteries_cannot_hold_is_reported_not_infeasible() ->
     assert plan.unheld_kw == pytest.approx([4.0 - 1.9, 0.0], abs=1e-6)
     held = solve_community_mpc(_problem(fixed=(2.0, np.nan)))
     assert np.all(held.unheld_kw == 0.0) and held.reserve_kw[0] == pytest.approx(2.0)
+
+
+def test_a_reserve_margin_sells_only_the_unmargined_share_of_what_is_held() -> None:
+    # same 15-min limit as above: 1.9 kW held, of which (1 - 0.5) is sold
+    plan = solve_community_mpc(_problem(members=1, initial_kwh=np.array([1.5]),
+                                        final_kwh_min=np.array([1.0]),
+                                        reserve_margin=np.array([0.5, 0.0])))
+
+    assert plan.member_reserve_kw[0, 0] == pytest.approx(0.95, abs=1e-6)
+    with pytest.raises(ValueError, match="reserve_margin"):
+        solve_community_mpc(_problem(reserve_margin=np.array([1.0, 0.0])))
