@@ -284,7 +284,7 @@ def solve_community_mpc(
     if status != highspy.HighsModelStatus.kOptimal:
         raise RuntimeError(f"community planner: HiGHS ended with {highs.modelStatusToString(status)}")
     x = np.asarray(highs.getSolution().col_value)
-    member_reserve = x[r]
+    member_reserve = np.maximum(x[r], 0.0)  # solver tolerance can leave -1e-9; shares must be >= 0
     unheld = np.zeros(blocks)
     unheld[fixed] = x[u]
     return CommunityMPCPlan(
