@@ -25,6 +25,9 @@ dependencies = [
 gurobi = [
     "gurobipy==13.0.2",
 ]
+learn = [
+    "scikit-learn>=1.5",
+]
 
 [dependency-groups]
 dev = [

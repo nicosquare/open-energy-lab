@@ -13,6 +13,7 @@ pytestmark = pytest.mark.notebook
 NOTEBOOK_PATH = Path("examples/district_cooling/plant_walkthrough.ipynb")
 CONTROLLERS_PATH = Path("examples/district_cooling/controllers_walkthrough.ipynb")
 MPC_PATH = Path("examples/district_cooling/mpc_walkthrough.ipynb")
+SURROGATE_PATH = Path("examples/district_cooling/surrogate_walkthrough.ipynb")
 
 
 def test_plant_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, monkeypatch) -> None:
@@ -51,6 +52,17 @@ def test_mpc_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, 
         tmp_path,
         monkeypatch,
     )
+
+def test_surrogate_notebook_executes_and_is_committed_without_outputs(tmp_path: Path, monkeypatch) -> None:
+    pytest.importorskip("sklearn")
+    _execute_with_checks(
+        SURROGATE_PATH,
+        "assert features.shape[1] == len(FEATURE_NAMES)\n"
+        "assert surrogate_table.loc['surrogate, 0% error', 'saving (%)'] > 0.5 * surrogate_table.loc['MPC, 0% error', 'saving (%)'] > 0",
+        tmp_path,
+        monkeypatch,
+    )
+
 
 def _execute_with_checks(path: Path, checks: str, tmp_path: Path, monkeypatch) -> None:
     import nbclient
