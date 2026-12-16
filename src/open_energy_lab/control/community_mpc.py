@@ -26,6 +26,9 @@ Constraints (dt = 0.25 h, T_min = 0.25 h, Gamma in hours):
 * reserve margin delta[b] in [0, 1): the batteries keep headroom for the held
   capacity r / (1 - delta) and sell r, so every r term above (and rmax >= r)
   is scaled by 1 / (1 - delta) (fixed-margin policies of the study).
+* fixed shares w[b, i] (optional, fixed blocks only): each member holds its share
+  of what the community holds, r[i,b] = w[b,i] (R[b] - u[b]), for blocks whose
+  split is already in force (a running block on an intraday re-plan).
 
 Objective (EUR, minimised): import price (sum m - s) + shared price s -
 export price (sum x - s) - capacity price R / 1000 over decided blocks +
@@ -74,6 +77,7 @@ class CommunityMPCProblem:
     # EUR per kW of a fixed offer not held; above any capacity price (EUR/MW / 1000) or energy value
     unheld_penalty_eur_per_kw: float = 100.0
     reserve_margin: np.ndarray | None = None  # (blocks,) share of held capacity not sold; default 0
+    fixed_shares: np.ndarray | None = None  # (blocks, members); nan rows are free; fixed blocks only
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +120,8 @@ def _validated(problem: CommunityMPCProblem) -> dict[str, np.ndarray]:
     }
     margin = problem.reserve_margin
     arrays["margin"] = np.zeros(arrays["price"].shape) if margin is None else np.asarray(margin, dtype=float)
+    shares = problem.fixed_shares
+    arrays["shares"] = np.full((arrays["price"].shape[0], n), np.nan) if shares is None else np.asarray(shares, dtype=float)
     final = problem.final_kwh_min
     arrays["final"] = arrays["initial"] if final is None else np.asarray(final, dtype=float)
     expected = {"pv": (steps, n), "initial": (n,), "final": (n,), "import": (steps,),
@@ -128,9 +134,15 @@ def _validated(problem: CommunityMPCProblem) -> dict[str, np.ndarray]:
         raise ValueError("block_of_step must index capacity_price and fixed_reserve_kw")
     if arrays["margin"].shape != blocks or not np.all((arrays["margin"] >= 0) & (arrays["margin"] < 1)):
         raise ValueError("reserve_margin must be (blocks,) in [0, 1)")
-    finite = [v for k, v in arrays.items() if k != "fixed"]
+    w = arrays["shares"]
+    pinned = ~np.isnan(w).all(axis=1) if w.shape == (blocks[0], n) else None
+    if (pinned is None or np.isnan(w[pinned]).any() or np.any(w[pinned] < 0)
+            or not np.allclose(w[pinned].sum(axis=1), 1.0) or np.isnan(arrays["fixed"][pinned]).any()):
+        raise ValueError("fixed_shares must be (blocks, members): nan rows, or shares >= 0 summing to 1 "
+                         "on fixed blocks")
+    finite = [v for k, v in arrays.items() if k not in ("fixed", "shares")]
     if not all(np.isfinite(v).all() for v in finite):
-        raise ValueError("inputs must be finite (fixed_reserve_kw may hold nan)")
+        raise ValueError("inputs must be finite (fixed_reserve_kw and fixed_shares may hold nan)")
     if not math.isfinite(problem.gamma_hours) or problem.gamma_hours < 0:
         raise ValueError("gamma_hours must be finite and non-negative")
     if not math.isfinite(problem.unheld_penalty_eur_per_kw) or problem.unheld_penalty_eur_per_kw <= 0:
@@ -237,8 +249,13 @@ def solve_community_mpc(
     for grid_col in (imp, exp):  # shared <= community import and export
         rows.add(np.full(steps, -np.inf), np.zeros(steps), (s_col, 1.0), (grid_col, -1.0))
     u = col("u", (fixed.size,))
-    if fixed.size:
-        rows.add(a["fixed"][fixed], a["fixed"][fixed], (r[fixed], 1.0), (u, 1.0))
+    split = ~np.isnan(a["shares"][fixed]).all(axis=1)  # fixed blocks whose member split is set
+    if (~split).any():
+        rows.add(a["fixed"][fixed[~split]], a["fixed"][fixed[~split]], (r[fixed[~split]], 1.0), (u[~split], 1.0))
+    if split.any():
+        w = a["shares"][fixed[split]]
+        rhs = (w * a["fixed"][fixed[split], None]).ravel()
+        rows.add(rhs, rhs, (r[fixed[split]], 1.0), (np.broadcast_to(u[split, None], w.shape), w))
     if integer:
         zeros = np.zeros(decided.size)
         rows.add(zeros, zeros, (r[decided], 1.0),
