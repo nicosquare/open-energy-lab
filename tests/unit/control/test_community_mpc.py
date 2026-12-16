@@ -145,3 +145,20 @@ def test_a_reserve_margin_sells_only_the_unmargined_share_of_what_is_held() -> N
     assert plan.member_reserve_kw[0, 0] == pytest.approx(0.95, abs=1e-6)
     with pytest.raises(ValueError, match="reserve_margin"):
         solve_community_mpc(_problem(reserve_margin=np.array([1.0, 0.0])))
+
+
+def test_fixed_shares_pin_each_members_part_of_a_fixed_offer() -> None:
+    plan = solve_community_mpc(_problem(members=2, fixed=(2.0, np.nan),
+                                        fixed_shares=np.array([[0.25, 0.75], [np.nan, np.nan]])))
+    assert plan.member_reserve_kw[0] == pytest.approx([0.5, 1.5], abs=1e-6)
+    assert plan.unheld_kw[0] == pytest.approx(0.0, abs=1e-6)
+
+    # member 0 alone cannot hold 8 kW (5 kW battery): the shortfall is unheld, not moved to member 1
+    short = solve_community_mpc(_problem(members=2, fixed=(8.0, np.nan),
+                                         fixed_shares=np.array([[1.0, 0.0], [np.nan, np.nan]])))
+    assert short.member_reserve_kw[0, 1] == pytest.approx(0.0, abs=1e-6)
+    assert short.unheld_kw[0] > 2.0
+    assert short.member_reserve_kw[0, 0] == pytest.approx(8.0 - short.unheld_kw[0], abs=1e-6)
+
+    with pytest.raises(ValueError, match="fixed_shares"):  # shares on a block the planner decides
+        solve_community_mpc(_problem(members=2, fixed_shares=np.array([[0.5, 0.5], [np.nan, np.nan]])))
