@@ -26,6 +26,7 @@ from .plant import (
     wet_bulb_stull,
 )
 from .surrogate import (
+    EVENT_FEATURE_NAMES,
     FEATURE_NAMES,
     SurrogateInputs,
     fit_surrogate,
@@ -37,6 +38,7 @@ from .surrogate import (
 __all__ = [
     "Auxiliaries",
     "ChillerGroup",
+    "EVENT_FEATURE_NAMES",
     "FEATURE_NAMES",
     "Plant",
     "Replay",

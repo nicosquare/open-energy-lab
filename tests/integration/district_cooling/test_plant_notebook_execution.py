@@ -58,7 +58,9 @@ def test_surrogate_notebook_executes_and_is_committed_without_outputs(tmp_path: 
     _execute_with_checks(
         SURROGATE_PATH,
         "assert features.shape[1] == len(FEATURE_NAMES)\n"
-        "assert surrogate_table.loc['surrogate, 0% error', 'saving (%)'] > 0.5 * surrogate_table.loc['MPC, 0% error', 'saving (%)'] > 0",
+        "assert surrogate_table.loc['surrogate, 0% error', 'saving (%)'] > 0.5 * surrogate_table.loc['MPC, 0% error', 'saving (%)'] > 0"
+        "\nassert event_features.shape[1] == len(FEATURE_NAMES) + len(EVENT_FEATURE_NAMES)"
+        "\nassert event_table.loc['MPC, 0% error', 'missed hours'] == 0",
         tmp_path,
         monkeypatch,
     )
