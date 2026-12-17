@@ -30,12 +30,19 @@ FEATURE_NAMES = (
     "window_peak_so_far_kw",
     "temperature_factor",
 )
+# appended when the inputs carry demand-response events (``SurrogateInputs.event_cut_kw``)
+EVENT_FEATURE_NAMES = ("hours_to_event", "in_event", "event_cut_kw")
+EVENT_LOOKAHEAD_H = 48
 
 
 @dataclass(frozen=True)
 class SurrogateInputs:
     """What the controller knows: true load and the forecast error it sees (as in ``mpc``), the
-    clock, prices, the peak window and the billing periods (-1: hour not billed)."""
+    clock, prices, the peak window and the billing periods (-1: hour not billed).
+
+    Demand-response events (optional, both or neither): ``event_cut_kw`` is the cut asked for in
+    each hour (0 outside events; include any safety margin), ``event_known_from`` the first hour at
+    which that hour's event is announced. Before then the controller does not know about it."""
 
     load_rt: np.ndarray
     temperature_factor: np.ndarray
@@ -45,6 +52,8 @@ class SurrogateInputs:
     capacity_rth: float
     load_error: np.ndarray | None = None
     billing_period: np.ndarray | None = None
+    event_cut_kw: np.ndarray | None = None
+    event_known_from: np.ndarray | None = None
 
     def __post_init__(self) -> None:
         n = np.asarray(self.load_rt).shape
@@ -55,11 +64,23 @@ class SurrogateInputs:
             raise ValueError("billing_period must match load_rt")
         object.__setattr__(self, "load_rt", np.asarray(self.load_rt, dtype=float))
         object.__setattr__(self, "billing_period", period)
+        if (self.event_cut_kw is None) != (self.event_known_from is None):
+            raise ValueError("give both event_cut_kw and event_known_from, or neither")
+        if self.event_cut_kw is not None:
+            cut = np.broadcast_to(np.asarray(self.event_cut_kw, dtype=float), n)
+            known = np.broadcast_to(np.asarray(self.event_known_from, dtype=float), n)
+            object.__setattr__(self, "event_cut_kw", cut)
+            object.__setattr__(self, "event_known_from", known)
+
+    @property
+    def feature_names(self) -> tuple[str, ...]:
+        return FEATURE_NAMES + (EVENT_FEATURE_NAMES if self.event_cut_kw is not None else ())
 
 
 def surrogate_features(inputs: SurrogateInputs, t: int, soc_rth: float, peak_kw: float, window_peak_kw: float) -> np.ndarray:
-    """Feature vector (``FEATURE_NAMES``) for hour ``t`` from the stored cooling at the start of the
-    hour and the metered peaks so far in the current billing period."""
+    """Feature vector (``inputs.feature_names``) for hour ``t`` from the stored cooling at the start
+    of the hour and the metered peaks so far in the current billing period. Event features see only
+    the events announced by hour ``t``, within ``EVENT_LOOKAHEAD_H``."""
 
     x = inputs
     n = x.load_rt.size
@@ -67,7 +88,7 @@ def surrogate_features(inputs: SurrogateInputs, t: int, soc_rth: float, peak_kw:
     seen = x.load_rt[day] if x.load_error is None else np.maximum(x.load_rt[day] * (1.0 + x.load_error[t, : day.stop - t]), 0.0)
     ahead = np.flatnonzero(x.in_window[day])
     price = float(x.price_per_kwh[t])
-    return np.array([
+    base = [
         x.hour_of_day[t],
         ahead[0] if ahead.size else 24,
         float(x.in_window[t]),
@@ -82,7 +103,12 @@ def surrogate_features(inputs: SurrogateInputs, t: int, soc_rth: float, peak_kw:
         peak_kw,
         window_peak_kw,
         x.temperature_factor[t],
-    ], dtype=float)
+    ]
+    if x.event_cut_kw is not None:
+        span = slice(t, min(t + EVENT_LOOKAHEAD_H, n))
+        known = np.flatnonzero((x.event_cut_kw[span] > 0.0) & (x.event_known_from[span] <= t))
+        base += [known[0], float(known[0] == 0), x.event_cut_kw[t + known[0]]] if known.size else [EVENT_LOOKAHEAD_H, 0.0, 0.0]
+    return np.array(base, dtype=float)
 
 
 def _peaks_so_far(inputs: SurrogateInputs, kw: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

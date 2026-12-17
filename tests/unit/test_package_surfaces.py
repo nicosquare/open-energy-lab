@@ -107,6 +107,7 @@ EXPECTED_EXPORTS = {
     "district_cooling": [
         "Auxiliaries",
         "ChillerGroup",
+        "EVENT_FEATURE_NAMES",
         "FEATURE_NAMES",
         "Plant",
         "Replay",

@@ -4,12 +4,14 @@ import numpy as np
 import pytest
 
 from open_energy_lab.district_cooling import (
+    EVENT_FEATURE_NAMES,
     FEATURE_NAMES,
     SurrogateInputs,
     fit_surrogate,
     mpc,
     replay,
     surrogate_dataset,
+    surrogate_features,
     surrogate_policy,
 )
 
@@ -69,3 +71,37 @@ def test_a_fitted_tree_imitates_a_time_of_use_plan() -> None:
 def test_billing_period_must_match_the_load() -> None:
     with pytest.raises(ValueError):
         inputs(billing_period=np.zeros(3))
+
+
+def event_inputs(cut=30.0, known_from=6):
+    event = (np.arange(48) >= 18) & (np.arange(48) < 22)
+    return inputs(event_cut_kw=np.where(event, cut, 0.0), event_known_from=np.where(event, known_from, 10**6)), event
+
+
+def test_event_features_appear_only_once_the_event_is_announced() -> None:
+    x_in, _ = event_inputs()
+    names = list(x_in.feature_names)
+    assert names[-len(EVENT_FEATURE_NAMES):] == list(EVENT_FEATURE_NAMES) and list(inputs().feature_names) == list(FEATURE_NAMES)
+    f = lambda t: dict(zip(names, surrogate_features(x_in, t, 0.0, 0.0, 0.0)))  # noqa: E731
+    assert (f(5)["hours_to_event"], f(5)["event_cut_kw"]) == (48, 0.0)
+    assert (f(6)["hours_to_event"], f(6)["in_event"], f(6)["event_cut_kw"]) == (12, 0.0, 30.0)
+    assert (f(19)["hours_to_event"], f(19)["in_event"]) == (0, 1.0)
+    assert f(22)["hours_to_event"] == 48
+
+
+def test_event_rows_match_online_features_under_a_capped_teacher() -> None:
+    plant = make_plant()
+    x_in, event = event_inputs()
+    base = replay(plant, LOAD, 1.0, np.zeros(48), 0.0).total_kw
+    cap = np.where(event, base - 30.0, np.inf)
+    teacher = replay(plant, LOAD[:24], 1.0, mpc(plant, LOAD, 1.0, TOU, horizon_h=12, power_cap_kw=cap), 0.0)
+    features, flows = surrogate_dataset(teacher, x_in, 0.0)
+    assert features.shape == (24, len(FEATURE_NAMES) + len(EVENT_FEATURE_NAMES))
+    model = Replayer(flows)
+    replay(plant, LOAD[:24], 1.0, surrogate_policy(model, x_in), 0.0)
+    assert np.allclose(np.vstack(model.seen), features)
+
+
+def test_events_need_both_cut_and_announcement() -> None:
+    with pytest.raises(ValueError):
+        inputs(event_cut_kw=np.zeros(48))
