@@ -104,3 +104,21 @@ def test_offers_are_whole_megawatts():
         offer_kw([-5.0, 999.0, 999.9999999, 1000.0, 2999.0]), [0.0, 0.0, 1000.0, 1000.0, 2000.0]
     )
     assert offer_kw(7.5, step_kw=3.0) == 6.0
+
+
+def test_float_rounding_size_errors_are_never_outside():
+    f = _drop()
+    f[110:] = np.linspace(49.95, 50.0, f.size - 110)  # slow recovery: the lower edge is the expected change
+    noise = 1e-12 * R * np.random.default_rng(0).uniform(-1.0, 1.0, f.size)  # float-rounding size
+    events = performance_events(f, R * fcr_activation(f) + noise, R, dt_s=1.0)
+    assert not any(e.deviation for e in events)
+
+
+def test_telemetry_step_hides_dips_between_samples():
+    f = _drop()
+    response = R * fcr_activation(f)
+    for start in range(101, 100 + 900, 10):  # 5 s dips between 10 s samples from t0 = 99
+        response[start:start + 5] = 0.0
+    assert _by_check(performance_events(f, response, R, dt_s=1.0))["F2", 2].deviation
+    sampled = performance_events(f, response, R, dt_s=1.0, telemetry_step_s=10.0)
+    assert not _by_check(sampled)["F2", 2].deviation
