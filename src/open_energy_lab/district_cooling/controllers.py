@@ -93,6 +93,8 @@ class Schedule:
     objective: float
     status: str
     solve_seconds: float
+    best_bound: float = float("nan")  # solver's lower bound on the objective when it stopped
+    mip_gap: float = float("nan")  # (objective - best_bound) / |objective|; below mip_rel_gap unless time-limited
 
 
 def perfect_forecast(
@@ -216,6 +218,10 @@ def perfect_forecast(
         return np.array([pyo.value(var[t]) for t in index], dtype=float)
 
     ckw = values(m.ckw)
+    objective = float(pyo.value(m.cost))
+    bound = result.best_objective_bound
+    bound = float("nan") if bound is None else float(bound)
+    gap = (objective - bound) / abs(objective) if objective else 0.0
     excess = np.zeros(n_t)
     excess[capped] = values(m.excess, capped)
     return Schedule(
@@ -226,9 +232,11 @@ def perfect_forecast(
         total_kw=ckw + a.kw_per_rt * values(m.p) + a.base_kw,
         unmet_rt=values(m.unmet),
         cap_excess_kw=excess,
-        objective=float(pyo.value(m.cost)),
+        objective=objective,
         status=status,
         solve_seconds=seconds,
+        best_bound=bound,
+        mip_gap=gap,
     )
 
 

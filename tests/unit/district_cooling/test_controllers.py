@@ -71,6 +71,13 @@ def test_perfect_forecast_schedule_replays_to_its_own_cost() -> None:
     assert trace.unmet_rt.sum() == pytest.approx(0.0, abs=1e-6) and trace.soc_rth[-1] >= 100.0 - 1e-6
 
 
+def test_perfect_forecast_reports_bound_and_gap() -> None:
+    schedule = perfect_forecast(make_plant(), LOAD, 1.0, TOU, 100.0, mip_rel_gap=1e-2)
+    assert schedule.best_bound <= schedule.objective + 1e-6
+    assert 0.0 <= schedule.mip_gap <= 1e-2 + 1e-9
+    assert schedule.mip_gap == pytest.approx((schedule.objective - schedule.best_bound) / abs(schedule.objective))
+
+
 def test_flat_price_with_lossy_tank_never_shifts() -> None:
     # Constant kW/RT (linear part-load curve, fixed weather): any stored RT-h costs 1/eta - 1 more.
     linear = make_plant(efficiency=0.9, plr_points=(0.3, 1.0), power_fraction=(0.3, 1.0))
