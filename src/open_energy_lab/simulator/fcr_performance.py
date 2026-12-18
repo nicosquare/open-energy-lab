@@ -16,7 +16,10 @@ RTE Regles SSY ch. 4 V02-20260101, art. 4.L.3.2.2:
 Choices the text leaves open (Decision 10): a variation qualifies when |f(t) - f(t0)|
 exceeds 35 mHz within 10 s (35 mHz / 3.5 mHz/s); F4 events do not overlap their 120 s
 window; RTE's filter on the estimated gain (0.8 < K_est / K_th < 1.2) is skipped because
-the replay's gain is exact; q, RTE's power-measurement quantisation, defaults to 0.
+the replay's gain is exact; q, RTE's power-measurement quantisation, defaults to 0 (a
+margin of 1e-9 R stays, so float rounding in a summed response is never outside).
+RTE checks its 10 s power telemetry (art. 4.F.2: "telemesure de puissance active au pas
+10 secondes"); ``telemetry_step_s`` samples the window every that many seconds from t0.
 """
 
 from __future__ import annotations
@@ -90,7 +93,7 @@ def excursions(frequency_hz: np.ndarray, *, dt_s: float) -> list[tuple[int, int]
     return events
 
 
-def _outside_share(f, response, capacity, t0, direction, steps, dt_s, q):
+def _outside_share(f, response, capacity, t0, direction, steps, dt_s, q, stride):
     window = slice(t0, t0 + steps + 1)
     a = fcr_activation(f[window])
     expected = capacity[window] * a - capacity[t0] * a[0]
@@ -103,7 +106,7 @@ def _outside_share(f, response, capacity, t0, direction, steps, dt_s, q):
         outside = measured < np.minimum(expected, filtered) - q
     else:
         outside = measured > np.maximum(expected, filtered) + q
-    return float(outside[1:].mean())
+    return float(outside[stride::stride].mean())
 
 
 def performance_events(
@@ -112,17 +115,23 @@ def performance_events(
     capacity_kw: float | np.ndarray,
     *,
     dt_s: float,
-    quantisation_kw: float = 0.0,
+    quantisation_kw: float | np.ndarray = 0.0,
+    telemetry_step_s: float | None = None,
 ) -> list[PerformanceEvent]:
     """F4 and F2 events of one replay, ordered by start time.
 
     ``response_kw`` is the delivered FCR power, upward positive. For a replay of
     ``activation`` it is ``capacity_kw * activation + replay.error_kw``. Events whose
     window runs past the data or that start with no capacity committed are skipped.
+    ``quantisation_kw`` (q) may vary per sample like ``capacity_kw``; the value at t0
+    applies. ``telemetry_step_s`` (None: every sample) is the step of the measurement
+    the envelope is checked on.
     """
     f = np.asarray(frequency_hz, dtype=float)
     response = np.asarray(response_kw, dtype=float)
     capacity = np.broadcast_to(np.asarray(capacity_kw, dtype=float), f.shape)
+    q = np.broadcast_to(np.asarray(quantisation_kw, dtype=float), f.shape)
+    stride = 1 if telemetry_step_s is None else max(1, round(telemetry_step_s / dt_s))
     if response.shape != f.shape:
         raise ValueError("response_kw must have one value per frequency sample")
     fast = fast_variations(f, dt_s=dt_s)
@@ -133,7 +142,8 @@ def performance_events(
         steps = round(window_s / dt_s)
         for t0, direction in starts:
             if t0 + steps < f.size and capacity[t0] > 0.0:
-                share = _outside_share(f, response, capacity, t0, direction, steps, dt_s, quantisation_kw)
+                margin = q[t0] + 1e-9 * capacity[t0]
+                share = _outside_share(f, response, capacity, t0, direction, steps, dt_s, margin, stride)
                 events.append(PerformanceEvent(check, case, t0 * dt_s, direction, share))
     return sorted(events, key=lambda e: (e.t0_s, e.check, e.case))
 
