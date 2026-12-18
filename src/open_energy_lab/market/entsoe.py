@@ -2397,6 +2397,7 @@ def parse_entsoe_document(
             or flow_direction != candidate_direction
             or (
                 not isinstance(request.profile, FranceQuarterHourDayAheadProfile)
+                and document_type != "A44"
                 and product_identity != candidate_product
             )
         ):
@@ -2439,6 +2440,7 @@ def parse_entsoe_document(
                         or isinstance(
                             request.profile, FranceQuarterHourDayAheadProfile
                         )
+                        or document_type == "A44"
                     ):
                         exact_duplicates += 1
                         continue
@@ -2462,7 +2464,9 @@ def parse_entsoe_document(
     assert source_unit is not None
     assert canonical_unit is not None
     assert product_identity is not None
-    if isinstance(request.profile, FranceQuarterHourDayAheadProfile):
+    if isinstance(request.profile, FranceQuarterHourDayAheadProfile) or (
+        document_type == "A44" and len(source_series_mrids) > 1
+    ):
         product_identity = MappingProxyType(
             {
                 "business_type": business_type,
@@ -3108,6 +3112,69 @@ def _publish_candidate(
             "ENTSO-E validated market artifact atomic publication failed",
             diagnostic=diagnostic,
         ) from None
+
+
+def fetch_entsoe_day_ahead_prices(
+    request: EntsoeMarketDataRequest,
+    *,
+    api_token: str,
+    transport: EntsoeTransport | None = None,
+) -> tuple[MarketObservation, ...]:
+    """Fetch only the hourly France A44 day-ahead prices, in memory.
+
+    Unlike ``fetch_entsoe_market_data`` it skips the A81 FCR series, so a gap
+    there does not block the prices, and a period of many days is one request.
+    The observations must cover the requested period continuously.
+    """
+
+    if not isinstance(request.profile, FranceEntsoeProfile):
+        raise EntsoeRequestValidationError(
+            "fetch_entsoe_day_ahead_prices needs the hourly France profile"
+        )
+    window = next(
+        w for w in build_entsoe_query_windows(request) if w.document_type == "A44"
+    )
+    result = request_entsoe_window(
+        request=request, window=window, api_token=api_token, transport=transport
+    )
+    response_id = f"response-a44-{hashlib.sha256(result.body).hexdigest()}"
+    parsed = [
+        parse_entsoe_document(
+            body,
+            request=request,
+            window=window,
+            response_id=response_id,
+            attempt_count=result.attempt_count,
+            archive_member=name,
+        )
+        for name, body in extract_entsoe_xml_members(
+            result.body,
+            media_type=result.media_type,
+            max_uncompressed_bytes=DEFAULT_MAX_RESPONSE_BYTES,
+        )
+    ]
+    by_start: dict[datetime, MarketObservation] = {}
+    for document in select_current_entsoe_documents(parsed).selected:
+        for observation in document.series.observations:
+            interval = observation.interval
+            if (
+                interval.start_utc >= request.requested_start_utc
+                and interval.end_utc <= request.requested_end_utc
+            ):
+                by_start[interval.start_utc] = observation
+    ordered = tuple(by_start[start] for start in sorted(by_start))
+    cursor = request.requested_start_utc
+    for observation in ordered:
+        if observation.interval.start_utc != cursor:
+            raise EntsoeCoverageError(
+                f"A44 day-ahead prices have a gap at {cursor.isoformat()}"
+            )
+        cursor = observation.interval.end_utc
+    if cursor != request.requested_end_utc:
+        raise EntsoeCoverageError(
+            f"A44 day-ahead prices end at {cursor.isoformat()}, before the requested end"
+        )
+    return ordered
 
 
 def fetch_entsoe_market_data(
